@@ -137,7 +137,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         completionHandler(UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             UIMenu(title: link.host ?? "", children: [
                 UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { _ in
-                    self?.store?.openInBackground(link)
+                    self?.store?.openInNewTab(link)
                 },
                 UIAction(title: "Bookmark Link", image: UIImage(systemName: "star")) { _ in
                     self?.store?.bookmarkLink?(link)
@@ -224,13 +224,13 @@ final class TabStore: ObservableObject {
         currentID = tab.id
     }
 
-    /// Adds a tab right after the current one without switching to it; it loads when opened.
-    func openInBackground(_ url: URL) {
+    /// Adds a tab right after the current one and switches to it.
+    func openInNewTab(_ url: URL) {
         let tab = Tab(url: url, ruleList: ruleList, deferLoad: true)
         tab.store = self
         let index = (tabs.firstIndex { $0.id == currentID } ?? tabs.count - 1) + 1
         tabs.insert(tab, at: index)
-        toast = "Opened in new tab"
+        currentID = tab.id
     }
 
     func close(_ tab: Tab) {
