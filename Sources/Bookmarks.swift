@@ -7,6 +7,8 @@ struct Bookmark: Codable, Identifiable, Hashable {
     var url: URL
     /// Kept in the Face ID–locked section, opened in private tabs, never on the start page.
     var isPrivate = false
+    /// Lower-case category tags, used to filter and search the private grid.
+    var tags: [String] = []
 
     init(title: String, url: URL, isPrivate: Bool = false) {
         self.title = title
@@ -20,6 +22,13 @@ struct Bookmark: Codable, Identifiable, Hashable {
         title = try c.decode(String.self, forKey: .title)
         url = try c.decode(URL.self, forKey: .url)
         isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
+
+    /// True when every word of the query appears in the title, site or tags.
+    func matches(_ query: String) -> Bool {
+        let haystack = ([title, url.host ?? ""] + tags).joined(separator: " ").lowercased()
+        return query.lowercased().split(separator: " ").allSatisfy { haystack.contains($0) }
     }
 }
 
@@ -103,6 +112,34 @@ final class BookmarkStore: ObservableObject {
     func remove(_ b: Bookmark) {
         items.removeAll { $0.id == b.id }
         Thumbs.delete(b.id)
+    }
+
+    /// Private-bookmark tags, most used first.
+    var privateTags: [String] {
+        let counts = hidden.flatMap(\.tags).reduce(into: [:]) { $0[$1, default: 0] += 1 }
+        return counts.keys.sorted { (counts[$0]!, $1) > (counts[$1]!, $0) }
+    }
+
+    static func parseTags(_ text: String) -> [String] {
+        var seen = Set<String>()
+        return text.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func setTags(_ tags: [String], for id: UUID) {
+        if let i = items.firstIndex(where: { $0.id == id }) { items[i].tags = tags }
+    }
+
+    func addTags(_ tags: [String], to ids: Set<UUID>) {
+        for i in items.indices where ids.contains(items[i].id) {
+            items[i].tags += tags.filter { !items[i].tags.contains($0) }
+        }
+    }
+
+    func remove(ids: Set<UUID>) {
+        items.removeAll { ids.contains($0.id) }
+        ids.forEach(Thumbs.delete)
     }
 
     func rename(_ b: Bookmark, to title: String) {
@@ -291,6 +328,23 @@ struct BookmarksView: View {
     @State private var newTitle = ""
     @State private var importResult: String?
     @AppStorage("privateColumns") private var privateColumns = 1
+    // Private grid: search, tag filter, multi-select.
+    @State private var query = ""
+    @State private var tagFilter: String?
+    @State private var selecting = false
+    @State private var selected: Set<UUID> = []
+    @State private var tagging: Set<UUID>?
+    @State private var tagText = ""
+    @State private var confirmDelete = false
+
+    private static let untagged = "untagged"
+
+    private var visible: [Bookmark] {
+        bookmarks.hidden.filter { b in
+            (query.isEmpty || b.matches(query)) &&
+            (tagFilter == nil || (tagFilter == Self.untagged ? b.tags.isEmpty : b.tags.contains(tagFilter!)))
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -320,23 +374,21 @@ struct BookmarksView: View {
                     if !showPrivate {
                         EditButton()
                     } else if unlocked {
-                        Button { privateColumns = privateColumns == 1 ? 2 : 1 } label: {
-                            Image(systemName: privateColumns == 1 ? "square.grid.2x2" : "rectangle.grid.1x2")
+                        HStack(spacing: 16) {
+                            Button(selecting ? "Cancel" : "Select") {
+                                selecting.toggle()
+                                selected = []
+                            }
+                            if !selecting {
+                                Button { privateColumns = privateColumns == 1 ? 2 : 1 } label: {
+                                    Image(systemName: privateColumns == 1 ? "square.grid.2x2" : "rectangle.grid.1x2")
+                                }
+                            }
                         }
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() }.bold() }
-                ToolbarItem(placement: .bottomBar) {
-                    if !showPrivate || unlocked {
-                        PasteButton(payloadType: String.self) { strings in
-                            let (added, skipped) = bookmarks.importLinks(from: strings.joined(separator: "\n"),
-                                                                         isPrivate: showPrivate)
-                            importResult = "Added \(added) link\(added == 1 ? "" : "s")"
-                                + (skipped > 0 ? ", skipped \(skipped) already saved" : "")
-                        }
-                        .labelStyle(.titleAndIcon)
-                    }
-                }
+                ToolbarItem(placement: .bottomBar) { bottomBar }
             }
             .alert(importResult ?? "", isPresented: Binding(get: { importResult != nil },
                                                             set: { if !$0 { importResult = nil } })) {
@@ -347,6 +399,22 @@ struct BookmarksView: View {
                 Button("Save") { if let r = renaming { bookmarks.rename(r, to: newTitle) } }
                 Button("Cancel", role: .cancel) {}
             }
+            .alert(tagAlertTitle, isPresented: Binding(get: { tagging != nil }, set: { if !$0 { tagging = nil } })) {
+                TextField("e.g. favorites, blonde", text: $tagText)
+                    .textInputAutocapitalization(.never)
+                Button("Save", action: saveTags)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Separate tags with commas.")
+            }
+            .confirmationDialog("Delete \(selected.count) bookmark\(selected.count == 1 ? "" : "s")?",
+                                isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    bookmarks.remove(ids: selected)
+                    selected = []
+                    selecting = false
+                }
+            }
         }
         .onChange(of: showPrivate) { if $0, !unlocked { unlock() } }
         .onChange(of: phase) { if $0 != .active { unlocked = false } }
@@ -355,6 +423,43 @@ struct BookmarksView: View {
             if showPrivate, phase != .active {
                 Rectangle().fill(.ultraThickMaterial).ignoresSafeArea()
             }
+        }
+    }
+
+    @ViewBuilder private var bottomBar: some View {
+        if showPrivate, unlocked, selecting {
+            HStack {
+                Button("Tag \(selected.count)") { tagText = ""; tagging = selected }
+                    .disabled(selected.isEmpty)
+                Spacer()
+                Button("Delete", role: .destructive) { confirmDelete = true }
+                    .disabled(selected.isEmpty)
+            }
+        } else if !showPrivate || unlocked {
+            PasteButton(payloadType: String.self) { strings in
+                let (added, skipped) = bookmarks.importLinks(from: strings.joined(separator: "\n"),
+                                                             isPrivate: showPrivate)
+                importResult = "Added \(added) link\(added == 1 ? "" : "s")"
+                    + (skipped > 0 ? ", skipped \(skipped) already saved" : "")
+            }
+            .labelStyle(.titleAndIcon)
+        }
+    }
+
+    private var tagAlertTitle: String {
+        guard let ids = tagging else { return "" }
+        return ids.count == 1 ? "Tags" : "Add tags to \(ids.count)"
+    }
+
+    private func saveTags() {
+        guard let ids = tagging else { return }
+        let tags = BookmarkStore.parseTags(tagText)
+        if ids.count == 1, let id = ids.first {
+            bookmarks.setTags(tags, for: id)   // single item: replace
+        } else {
+            bookmarks.addTags(tags, to: ids)  // many: add
+            selected = []
+            selecting = false
         }
     }
 
@@ -392,8 +497,36 @@ struct BookmarksView: View {
         }
     }
 
+    private var tagChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip("All", active: tagFilter == nil) { tagFilter = nil }
+                ForEach(bookmarks.privateTags, id: \.self) { tag in
+                    chip(tag, active: tagFilter == tag) { tagFilter = tagFilter == tag ? nil : tag }
+                }
+                chip("Untagged", active: tagFilter == Self.untagged) {
+                    tagFilter = tagFilter == Self.untagged ? nil : Self.untagged
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func chip(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(active ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var privateGrid: some View {
         ScrollView {
+            tagChips.padding(.top, 4)
             if bookmarks.pendingFetches > 0 {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -404,12 +537,42 @@ struct BookmarksView: View {
                 .padding(.top, 8)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: privateColumns), spacing: 8) {
-                ForEach(bookmarks.hidden) { b in
-                    Button { open(b.url, true); dismiss() } label: {
+                ForEach(visible) { b in
+                    Button {
+                        if selecting {
+                            if selected.contains(b.id) { selected.remove(b.id) } else { selected.insert(b.id) }
+                        } else {
+                            open(b.url, true)
+                            dismiss()
+                        }
+                    } label: {
                         ThumbView(id: b.id, version: bookmarks.thumbVersion)
+                            .overlay(alignment: .bottomLeading) {
+                                if !b.tags.isEmpty {
+                                    Text(b.tags.joined(separator: " · "))
+                                        .font(.caption2.bold())
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .padding(6)
+                                }
+                            }
+                            .overlay(alignment: .topTrailing) {
+                                if selecting {
+                                    Image(systemName: selected.contains(b.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title2)
+                                        .foregroundStyle(.white, selected.contains(b.id) ? Color.accentColor : .black.opacity(0.3))
+                                        .padding(8)
+                                }
+                            }
+                            .opacity(selecting && !selected.contains(b.id) ? 0.7 : 1)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
+                        Button { tagText = b.tags.joined(separator: ", "); tagging = [b.id] } label: {
+                            Label("Tags", systemImage: "tag")
+                        }
                         Button { bookmarks.fetchDetails([b.id], titles: false) } label: {
                             Label("Reload Preview", systemImage: "photo")
                         }
@@ -419,12 +582,15 @@ struct BookmarksView: View {
             }
             .padding(8)
         }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search tags or titles")
         .onAppear { bookmarks.fetchMissingPreviews() }
         .overlay {
             if bookmarks.hidden.isEmpty {
                 Text("Copy links, then tap Paste below.\nOr ★ a page in a private tab.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
+            } else if visible.isEmpty {
+                Text("No matches").foregroundStyle(.secondary)
             }
         }
     }
