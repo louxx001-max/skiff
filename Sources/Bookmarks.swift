@@ -186,7 +186,7 @@ final class BookmarkStore: ObservableObject {
             for i in items.indices where items[i].isPrivate { items[i].dead = false }
             let ids = hidden.map(\.id)
             Task.detached(priority: .utility) {
-                let bad = ids.filter { id in Thumbs.load(id).map(Thumbs.looksBlank) ?? false }
+                let bad = ids.filter { id in Thumbs.load(id).map { Thumbs.looksBlank($0) } ?? false }
                 await MainActor.run {
                     bad.forEach(Thumbs.delete)
                     self.thumbVersion += 1
