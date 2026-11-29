@@ -43,7 +43,7 @@ struct BrowserView: View {
         .sheet(isPresented: $showTabs) { TabsView() }
         .sheet(isPresented: $showBookmarks) {
             BookmarksView { url, isPrivate in
-                if isPrivate, !tab.isPrivate { store.newTab(url, isPrivate: true) } else { tab.load(url) }
+                if tab.isPrivate { tab.load(url) } else { store.newTab(url, isPrivate: true) }
             }
         }
     }
@@ -92,8 +92,7 @@ struct BrowserView: View {
                     } else if !editing, let url = tab.url {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            if let added = bookmarks.toggle(title: tab.title, url: url, isPrivate: tab.isPrivate),
-                           added.isPrivate {
+                            if let added = bookmarks.toggle(title: tab.title, url: url, isPrivate: true) {
                             // Screenshot as a fallback preview in case the page has no og:image.
                             tab.webView.takeSnapshot(with: nil) { image, _ in
                                 if let image { bookmarks.setFallbackThumb(image, for: added.id) }
@@ -161,36 +160,17 @@ struct BrowserView: View {
 }
 
 struct StartPage: View {
-    @EnvironmentObject private var bookmarks: BookmarkStore
     var isPrivate = false
     let open: (URL) -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 28) {
-                VStack(spacing: 6) {
-                    Text("Skiff")
-                        .font(.system(size: 44, weight: .bold, design: .rounded))
-                    if isPrivate {
-                        Label("Private: nothing is saved after you close this tab", systemImage: "eye.slash")
-                            .font(.footnote)
-                            .foregroundStyle(.purple)
-                    }
-                }
-                .padding(.top, 80)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 18) {
-                    ForEach(bookmarks.regular) { b in
-                        Button { open(b.url) } label: {
-                            VStack(spacing: 6) {
-                                Favicon(url: b.url, size: 30)
-                                    .frame(width: 60, height: 60)
-                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-                                Text(b.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 20)
+        VStack(spacing: 6) {
+            Text("Skiff")
+                .font(.system(size: 44, weight: .bold, design: .rounded))
+            if isPrivate {
+                Label("Private: nothing is saved after you close this tab", systemImage: "eye.slash")
+                    .font(.footnote)
+                    .foregroundStyle(.purple)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

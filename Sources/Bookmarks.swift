@@ -110,12 +110,13 @@ final class BookmarkStore: ObservableObject {
                   let saved = try? JSONDecoder().decode([Bookmark].self, from: data) {
             items = saved
             UserDefaults.standard.removeObject(forKey: key)
-        } else {
-            items = [
-                ("Google", "https://www.google.com"), ("YouTube", "https://m.youtube.com"),
-                ("Reddit", "https://www.reddit.com"), ("Wikipedia", "https://en.m.wikipedia.org"),
-                ("ESPN", "https://www.espn.com"), ("GitHub", "https://github.com"),
-            ].map { Bookmark(title: $0, url: URL(string: $1)!) }
+        }
+        // All bookmarks are private now: drop the old starter shortcuts, lock the rest.
+        let starters: Set<String> = ["www.google.com", "m.youtube.com", "www.reddit.com",
+                                     "en.m.wikipedia.org", "www.espn.com", "github.com"]
+        if items.contains(where: { !$0.isPrivate }) {
+            items = items.filter { $0.isPrivate || !(starters.contains($0.url.host ?? "") && ["", "/"].contains($0.url.path)) }
+            for i in items.indices { items[i].isPrivate = true }
         }
     }
 
@@ -444,10 +445,7 @@ struct BookmarksView: View {
     @Environment(\.scenePhase) private var phase
     /// Opens a bookmark; the flag is true for private bookmarks, which open in a private tab.
     let open: (URL, Bool) -> Void
-    @State private var showPrivate = false
     @State private var unlocked = false
-    @State private var renaming: Bookmark?
-    @State private var newTitle = ""
     @State private var importResult: String?
     @AppStorage("privateColumns") private var privateColumns = 1
     // Private grid: search, tag filter, multi-select.
@@ -466,31 +464,13 @@ struct BookmarksView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if !showPrivate {
-                    regularList
-                } else if unlocked {
-                    privateGrid
-                } else {
-                    lockedView
-                }
-            }
-            .safeAreaInset(edge: .top) {
-                Picker("", selection: $showPrivate) {
-                    Text("Bookmarks").tag(false)
-                    Label("Private", systemImage: "lock.fill").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.bottom, 6)
-                .background(.bar)
+                if unlocked { privateGrid } else { lockedView }
             }
             .navigationTitle("Bookmarks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if !showPrivate {
-                        EditButton()
-                    } else if unlocked {
+                    if unlocked {
                         HStack(spacing: 16) {
                             Button(selecting ? "Cancel" : "Select") {
                                 selecting.toggle()
@@ -511,11 +491,6 @@ struct BookmarksView: View {
                                                             set: { if !$0 { importResult = nil } })) {
                 Button("OK", role: .cancel) {}
             }
-            .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name", text: $newTitle)
-                Button("Save") { if let r = renaming { bookmarks.rename(r, to: newTitle) } }
-                Button("Cancel", role: .cancel) {}
-            }
             .alert(tagAlertTitle, isPresented: Binding(get: { tagging != nil }, set: { if !$0 { tagging = nil } })) {
                 TextField("e.g. favorites, blonde", text: $tagText)
                     .textInputAutocapitalization(.never)
@@ -533,18 +508,18 @@ struct BookmarksView: View {
                 }
             }
         }
-        .onChange(of: showPrivate) { if $0, !unlocked { unlock() } }
+        .onAppear(perform: unlock)
         .onChange(of: phase) { if $0 != .active { unlocked = false } }
-        // Keep the private grid out of the app-switcher snapshot.
+        // Keep the grid out of the app-switcher snapshot.
         .overlay {
-            if showPrivate, phase != .active {
+            if phase != .active {
                 Rectangle().fill(.ultraThickMaterial).ignoresSafeArea()
             }
         }
     }
 
     @ViewBuilder private var bottomBar: some View {
-        if showPrivate, unlocked, selecting {
+        if unlocked, selecting {
             HStack {
                 Button("Tag \(selected.count)") { tagText = ""; tagging = selected }
                     .disabled(selected.isEmpty)
@@ -552,10 +527,10 @@ struct BookmarksView: View {
                 Button("Delete", role: .destructive) { confirmDelete = true }
                     .disabled(selected.isEmpty)
             }
-        } else if !showPrivate || unlocked {
+        } else if unlocked {
             PasteButton(payloadType: String.self) { strings in
                 let (added, skipped) = bookmarks.importLinks(from: strings.joined(separator: "\n"),
-                                                             isPrivate: showPrivate)
+                                                             isPrivate: true)
                 importResult = "Added \(added) link\(added == 1 ? "" : "s")"
                     + (skipped > 0 ? ", skipped \(skipped) already saved" : "")
             }
@@ -577,40 +552,6 @@ struct BookmarksView: View {
             bookmarks.addTags(tags, to: ids)  // many: add
             selected = []
             selecting = false
-        }
-    }
-
-    private var regularList: some View {
-        List {
-            ForEach(bookmarks.regular) { b in
-                Button { open(b.url, false); dismiss() } label: {
-                    HStack(spacing: 12) {
-                        Favicon(url: b.url)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(b.title).foregroundStyle(.primary).lineLimit(1)
-                            Text(b.url.host ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                }
-                .swipeActions(edge: .leading) {
-                    Button("Rename") { newTitle = b.title; renaming = b }.tint(.blue)
-                }
-            }
-            .onDelete { offsets in
-                let list = bookmarks.regular
-                offsets.map { list[$0] }.forEach(bookmarks.remove)
-            }
-            .onMove { from, to in
-                // Reorder within the regular bookmarks, leaving private ones where they are.
-                var list = bookmarks.regular
-                list.move(fromOffsets: from, toOffset: to)
-                bookmarks.items = list + bookmarks.hidden
-            }
-        }
-        .overlay {
-            if bookmarks.regular.isEmpty {
-                Text("Tap ☆ in the address bar to save a page").foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -666,17 +607,6 @@ struct BookmarksView: View {
                                         .padding(.vertical, 5)
                                         .background(.red.opacity(0.85), in: Capsule())
                                         .foregroundStyle(.white)
-                                }
-                            }
-                            .overlay(alignment: .bottomLeading) {
-                                if !b.tags.isEmpty {
-                                    Text(b.tags.joined(separator: " · "))
-                                        .font(.caption2.bold())
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(.ultraThinMaterial, in: Capsule())
-                                        .padding(6)
                                 }
                             }
                             .overlay(alignment: .topTrailing) {
