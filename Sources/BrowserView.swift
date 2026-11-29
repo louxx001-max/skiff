@@ -19,7 +19,7 @@ struct BrowserView: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                if tab.url == nil { StartPage(isPrivate: tab.isPrivate) { tab.load($0) } }
+                if tab.url == nil { StartPage { tab.load($0) } }
                 WebView(webView: tab.webView)
                     .opacity(tab.url == nil ? 0 : 1)
                 if tab.isLoading {
@@ -57,8 +57,8 @@ struct BrowserView: View {
         .onChange(of: tab.url) { if !editing { address = $0?.host ?? "" } }
         .sheet(isPresented: $showTabs) { TabsView() }
         .sheet(isPresented: $showBookmarks) {
-            BookmarksView { url, isPrivate in
-                if tab.isPrivate { tab.load(url) } else { store.newTab(url, isPrivate: true) }
+            BookmarksView { url, _ in
+                tab.load(url)
             }
         }
     }
@@ -91,9 +91,8 @@ struct BrowserView: View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 HStack(spacing: 8) {
-                    Image(systemName: tab.isPrivate ? "eye.slash" : "magnifyingglass")
-                        .foregroundStyle(tab.isPrivate ? AnyShapeStyle(.purple) : AnyShapeStyle(.secondary))
-                    TextField(tab.isPrivate ? "Private search or address" : "Search or enter address", text: $address)
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search or enter address", text: $address)
                         .keyboardType(.webSearch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -122,8 +121,7 @@ struct BrowserView: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 44)
-                .background(tab.isPrivate ? Color.purple.opacity(0.18) : Color(.secondarySystemBackground),
-                            in: RoundedRectangle(cornerRadius: 12))
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                 if editing {
                     Button("Cancel", action: cancel)
                 }
@@ -175,18 +173,12 @@ struct BrowserView: View {
 }
 
 struct StartPage: View {
-    var isPrivate = false
     let open: (URL) -> Void
 
     var body: some View {
         VStack(spacing: 6) {
             Text("Skiff")
                 .font(.system(size: 44, weight: .bold, design: .rounded))
-            if isPrivate {
-                Label("Private: nothing is saved after you close this tab", systemImage: "eye.slash")
-                    .font(.footnote)
-                    .foregroundStyle(.purple)
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))

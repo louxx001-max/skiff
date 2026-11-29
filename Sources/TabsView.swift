@@ -25,9 +25,6 @@ struct TabsView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     HStack(spacing: 18) {
                         Button { store.newTab(); dismiss() } label: { Image(systemName: "plus") }
-                        Button { store.newTab(isPrivate: true); dismiss() } label: {
-                            Label("Private", systemImage: "eye.slash").labelStyle(.titleAndIcon)
-                        }
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -71,8 +68,7 @@ private struct TabCard: View {
                     .stroke(selected ? Color.accentColor : .clear, lineWidth: 3))
 
                 HStack(spacing: 4) {
-                    if tab.isPrivate { Image(systemName: "eye.slash").foregroundStyle(.purple) }
-                    Text(tab.title.isEmpty ? (tab.url?.host ?? (tab.isPrivate ? "Private Tab" : "New Tab")) : tab.title)
+                    Text(tab.title.isEmpty ? (tab.url?.host ?? "New Tab") : tab.title)
                         .lineLimit(1)
                         .foregroundStyle(.primary)
                 }

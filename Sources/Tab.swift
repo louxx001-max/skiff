@@ -4,8 +4,6 @@ import WebKit
 final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
     let webView: WKWebView
-    /// Private tabs keep cookies and site data in memory only and aren't restored on relaunch.
-    let isPrivate: Bool
     @Published var title = ""
     @Published var url: URL?
     @Published var progress = 0.0
@@ -25,10 +23,13 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     /// Set by TabStore so link menus can open background tabs and bookmark links.
     weak var store: TabStore?
 
-    init(url: URL? = nil, ruleList: WKContentRuleList? = nil, deferLoad: Bool = false, isPrivate: Bool = false) {
-        self.isPrivate = isPrivate
+    /// Every tab is private: one in-memory session shared by all tabs (so a login carries across
+    /// tabs) that is discarded when Skiff quits. Nothing is written to disk.
+    static let session = WKWebsiteDataStore.nonPersistent()
+
+    init(url: URL? = nil, ruleList: WKContentRuleList? = nil, deferLoad: Bool = false) {
         let config = WKWebViewConfiguration()
-        if isPrivate { config.websiteDataStore = .nonPersistent() }
+        config.websiteDataStore = Self.session
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         // Without the Safari token some sites serve a stripped-down page.
@@ -136,10 +137,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         completionHandler(UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             UIMenu(title: link.host ?? "", children: [
                 UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { _ in
-                    self?.store?.openInBackground(link, isPrivate: self?.isPrivate ?? false)
-                },
-                UIAction(title: "Open in Private Tab", image: UIImage(systemName: "eye.slash")) { _ in
-                    self?.store?.openInBackground(link, isPrivate: true)
+                    self?.store?.openInBackground(link)
                 },
                 UIAction(title: "Bookmark Link", image: UIImage(systemName: "star")) { _ in
                     self?.store?.bookmarkLink?(link)
@@ -197,9 +195,13 @@ final class TabStore: ObservableObject {
     private var ruleList: WKContentRuleList?
     private var rulesReady = false
     private let key = "openTabs"
+    private static let file = Thumbs.dir.deletingLastPathComponent().appendingPathComponent("tabs.json")
 
     init() {
-        let saved = (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap(URL.init(string:))
+        let stored = (try? Data(contentsOf: Self.file)).flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+            ?? UserDefaults.standard.stringArray(forKey: key) ?? []
+        UserDefaults.standard.removeObject(forKey: key)
+        let saved = stored.compactMap(URL.init(string:))
         tabs = saved.map { Tab(url: $0, deferLoad: true) }
         if tabs.isEmpty { tabs.append(Tab()) }
         tabs.forEach { $0.store = self }
@@ -214,21 +216,21 @@ final class TabStore: ObservableObject {
 
     var current: Tab { tabs.first { $0.id == currentID } ?? tabs[0] }
 
-    func newTab(_ url: URL? = nil, isPrivate: Bool = false) {
+    func newTab(_ url: URL? = nil) {
         // Tabs made before the rules finish compiling get them in AdBlock.load's callback.
-        let tab = Tab(url: url, ruleList: ruleList, deferLoad: !rulesReady, isPrivate: isPrivate)
+        let tab = Tab(url: url, ruleList: ruleList, deferLoad: !rulesReady)
         tab.store = self
         tabs.append(tab)
         currentID = tab.id
     }
 
     /// Adds a tab right after the current one without switching to it; it loads when opened.
-    func openInBackground(_ url: URL, isPrivate: Bool) {
-        let tab = Tab(url: url, ruleList: ruleList, deferLoad: true, isPrivate: isPrivate)
+    func openInBackground(_ url: URL) {
+        let tab = Tab(url: url, ruleList: ruleList, deferLoad: true)
         tab.store = self
         let index = (tabs.firstIndex { $0.id == currentID } ?? tabs.count - 1) + 1
         tabs.insert(tab, at: index)
-        toast = isPrivate ? "Opened in private tab" : "Opened in new tab"
+        toast = "Opened in new tab"
     }
 
     func close(_ tab: Tab) {
@@ -237,7 +239,9 @@ final class TabStore: ObservableObject {
     }
 
     func save() {
-        UserDefaults.standard.set(tabs.filter { !$0.isPrivate }.compactMap { $0.url?.absoluteString }, forKey: key)
+        // Only the addresses of open tabs, encrypted whenever the phone is locked.
+        let urls = tabs.compactMap { $0.url?.absoluteString }
+        try? JSONEncoder().encode(urls).write(to: Self.file, options: [.atomic, .completeFileProtection])
     }
 }
 

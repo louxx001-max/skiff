@@ -18,9 +18,9 @@ struct SkiffApp: App {
                         store.toast = "Bookmarked"
                     }
                 }
-                // Hide private tabs from the app-switcher snapshot.
+                // Hide pages from the app-switcher snapshot.
                 .overlay {
-                    if phase != .active, store.current.isPrivate {
+                    if phase != .active {
                         Rectangle().fill(.ultraThickMaterial).ignoresSafeArea()
                     }
                 }
