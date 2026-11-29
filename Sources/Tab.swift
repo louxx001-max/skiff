@@ -195,15 +195,15 @@ final class TabStore: ObservableObject {
     private var ruleList: WKContentRuleList?
     private var rulesReady = false
     private let key = "openTabs"
+    static let home = URL(string: "https://www.espn.com")!
     private static let file = Thumbs.dir.deletingLastPathComponent().appendingPathComponent("tabs.json")
 
     init() {
-        let stored = (try? Data(contentsOf: Self.file)).flatMap { try? JSONDecoder().decode([String].self, from: $0) }
-            ?? UserDefaults.standard.stringArray(forKey: key) ?? []
+        // Every launch starts clean on ESPN; tabs from the last session aren't kept.
+        // (Also clears tab lists saved by earlier versions.)
+        try? FileManager.default.removeItem(at: Self.file)
         UserDefaults.standard.removeObject(forKey: key)
-        let saved = stored.compactMap(URL.init(string:))
-        tabs = saved.map { Tab(url: $0, deferLoad: true) }
-        if tabs.isEmpty { tabs.append(Tab()) }
+        tabs = [Tab(url: Self.home, deferLoad: true)]
         tabs.forEach { $0.store = self }
         currentID = tabs.last!.id
         AdBlock.load { [weak self] list in
@@ -238,11 +238,6 @@ final class TabStore: ObservableObject {
         if tabs.isEmpty { newTab() } else if currentID == tab.id { currentID = tabs.last!.id }
     }
 
-    func save() {
-        // Only the addresses of open tabs, encrypted whenever the phone is locked.
-        let urls = tabs.compactMap { $0.url?.absoluteString }
-        try? JSONEncoder().encode(urls).write(to: Self.file, options: [.atomic, .completeFileProtection])
-    }
 }
 
 extension URL {

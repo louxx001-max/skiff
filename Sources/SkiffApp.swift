@@ -25,6 +25,5 @@ struct SkiffApp: App {
                     }
                 }
         }
-        .onChange(of: phase) { if $0 != .active { store.save() } }
     }
 }
