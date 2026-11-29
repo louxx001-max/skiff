@@ -371,20 +371,14 @@ struct BookmarksView: View {
     @AppStorage("privateColumns") private var privateColumns = 1
     // Private grid: search, tag filter, multi-select.
     @State private var query = ""
-    @State private var tagFilter: String?
     @State private var selecting = false
     @State private var selected: Set<UUID> = []
     @State private var tagging: Set<UUID>?
     @State private var tagText = ""
     @State private var confirmDelete = false
 
-    private static let untagged = "untagged"
-
     private var visible: [Bookmark] {
-        bookmarks.hidden.filter { b in
-            (query.isEmpty || b.matches(query)) &&
-            (tagFilter == nil || (tagFilter == Self.untagged ? b.tags.isEmpty : b.tags.contains(tagFilter!)))
-        }
+        query.isEmpty ? bookmarks.hidden : bookmarks.hidden.filter { $0.matches(query) }
     }
 
     var body: some View {
@@ -538,36 +532,8 @@ struct BookmarksView: View {
         }
     }
 
-    private var tagChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                chip("All", active: tagFilter == nil) { tagFilter = nil }
-                ForEach(bookmarks.privateTags, id: \.self) { tag in
-                    chip(tag, active: tagFilter == tag) { tagFilter = tagFilter == tag ? nil : tag }
-                }
-                chip("Untagged", active: tagFilter == Self.untagged) {
-                    tagFilter = tagFilter == Self.untagged ? nil : Self.untagged
-                }
-            }
-            .padding(.horizontal, 8)
-        }
-    }
-
-    private func chip(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.subheadline)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(active ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
-                .foregroundStyle(active ? .white : .primary)
-        }
-        .buttonStyle(.plain)
-    }
-
     private var privateGrid: some View {
         ScrollView {
-            tagChips.padding(.top, 4)
             if bookmarks.pendingFetches > 0 {
                 HStack(spacing: 8) {
                     ProgressView()
