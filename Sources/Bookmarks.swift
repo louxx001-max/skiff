@@ -54,7 +54,7 @@ enum Thumbs {
     static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 
     /// True for screenshots that came out flat (white/black page) or heavily blurred (age gate).
-    static func looksBlank(_ image: UIImage) -> Bool {
+    static func looksBlank(_ image: UIImage, sensitive: Bool = false) -> Bool {
         guard let cg = image.cgImage else { return true }
         let w = 96, h = 54
         var px = [UInt8](repeating: 0, count: w * h)
@@ -68,7 +68,7 @@ enum Thumbs {
         var edges = 0.0
         for y in 0..<h { for x in 0..<(w - 1) { edges += abs(values[y * w + x] - values[y * w + x + 1]) } }
         edges /= Double(h * (w - 1))
-        return spread < 10 || edges < 3
+        return spread < 10 || edges < (sensitive ? 5 : 3)
     }
 
     static func save(_ image: UIImage, for id: UUID) {
@@ -204,7 +204,15 @@ final class BookmarkStore: ObservableObject {
     func retryMissing() {
         attempted.subtract(hidden.map(\.id))
         PageRenderer.shared.forgetAttempts()
-        fetchMissingPreviews()
+        // Also redo stills that look blurred or blank. The old one stays until a clearer one arrives.
+        let ids = hidden.filter { !$0.dead }.map(\.id)
+        Task.detached(priority: .userInitiated) {
+            let blurry = ids.filter { id in Thumbs.load(id).map { Thumbs.looksBlank($0, sensitive: true) } ?? false }
+            await MainActor.run {
+                self.fetchDetails(blurry, titles: false, force: true)
+                self.fetchMissingPreviews()
+            }
+        }
     }
 
     /// Saves a screenshot as the preview unless the page's own preview image already arrived.
@@ -250,7 +258,7 @@ final class BookmarkStore: ObservableObject {
                             var image: UIImage?
                             if wantImage, let src = page?.image,
                                let (data, _) = try? await session.data(from: src) {
-                                image = UIImage(data: data)
+                                image = UIImage(data: data).flatMap { Thumbs.looksBlank($0) ? nil : $0 }
                             }
                             return (b.id, page, image)
                         }
