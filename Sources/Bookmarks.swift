@@ -246,7 +246,8 @@ final class BookmarkStore: ObservableObject {
             var b = items[i]
             if result.dead { b.dead = true }
             if let title = result.title, !title.isEmpty, b.title == b.url.host { b.title = title }
-            if !result.dead, !b.autoTagged {
+            // Always merge: the plain download may have only seen an age gate and tagged the site name.
+            if !result.dead {
                 b.tags += Self.autoTags(b.url, result.keywords).filter { !b.tags.contains($0) }
                 b.autoTagged = true
             }
