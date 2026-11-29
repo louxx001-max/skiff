@@ -4,6 +4,8 @@ import WebKit
 final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
     let webView: WKWebView
+    /// Private tabs keep cookies and site data in memory only and aren't restored on relaunch.
+    let isPrivate: Bool
     @Published var title = ""
     @Published var url: URL?
     @Published var progress = 0.0
@@ -21,8 +23,10 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     private var bypassNext = false
     private var observers: [NSKeyValueObservation] = []
 
-    init(url: URL? = nil, ruleList: WKContentRuleList? = nil, deferLoad: Bool = false) {
+    init(url: URL? = nil, ruleList: WKContentRuleList? = nil, deferLoad: Bool = false, isPrivate: Bool = false) {
+        self.isPrivate = isPrivate
         let config = WKWebViewConfiguration()
+        if isPrivate { config.websiteDataStore = .nonPersistent() }
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         // Without the Safari token some sites serve a stripped-down page.
@@ -66,6 +70,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     }
 
     func load(_ url: URL) {
+        let url = url.withoutTracking ?? url
         pending = nil
         bypassNext = true
         self.url = url
@@ -92,7 +97,7 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         }
         if bypassNext {
             bypassNext = false
-            return decisionHandler(.allow)
+            return allow(action, decisionHandler)
         }
         let web = ["http", "https", "about", "blob", "data"].contains(target.scheme ?? "")
         if !web {
@@ -107,7 +112,17 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
             blocked = target
             return decisionHandler(.cancel)
         }
-        decisionHandler(.allow)
+        allow(action, decisionHandler)
+    }
+
+    /// Lets a main-frame navigation through, reloading it without tracking tags if it has any.
+    private func allow(_ action: WKNavigationAction, _ decisionHandler: (WKNavigationActionPolicy) -> Void) {
+        if action.request.httpMethod == "GET", let clean = action.request.url?.withoutTracking {
+            decisionHandler(.cancel)
+            load(clean)
+        } else {
+            decisionHandler(.allow)
+        }
     }
 
     // target="_blank" links open in the same tab; script-opened windows are blocked.
@@ -168,9 +183,9 @@ final class TabStore: ObservableObject {
 
     var current: Tab { tabs.first { $0.id == currentID } ?? tabs[0] }
 
-    func newTab(_ url: URL? = nil) {
+    func newTab(_ url: URL? = nil, isPrivate: Bool = false) {
         // Tabs made before the rules finish compiling get them in AdBlock.load's callback.
-        let tab = Tab(url: url, ruleList: ruleList, deferLoad: !rulesReady)
+        let tab = Tab(url: url, ruleList: ruleList, deferLoad: !rulesReady, isPrivate: isPrivate)
         tabs.append(tab)
         currentID = tab.id
     }
@@ -181,11 +196,30 @@ final class TabStore: ObservableObject {
     }
 
     func save() {
-        UserDefaults.standard.set(tabs.compactMap { $0.url?.absoluteString }, forKey: key)
+        UserDefaults.standard.set(tabs.filter { !$0.isPrivate }.compactMap { $0.url?.absoluteString }, forKey: key)
     }
 }
 
 extension URL {
+    private static let trackingParams: Set<String> = [
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid", "twclid", "ttclid",
+        "igshid", "mc_cid", "mc_eid", "_hsenc", "_hsmi", "mkt_tok", "vero_id", "oly_anon_id",
+        "oly_enc_id", "rb_clickid", "s_cid", "ref_src", "spm",
+    ]
+
+    /// This URL with utm_* and click-ID tags removed, or nil if it has none.
+    var withoutTracking: URL? {
+        guard var c = URLComponents(url: self, resolvingAgainstBaseURL: false),
+              let items = c.queryItems, !items.isEmpty else { return nil }
+        let kept = items.filter {
+            let name = $0.name.lowercased()
+            return !name.hasPrefix("utm_") && !Self.trackingParams.contains(name)
+        }
+        guard kept.count < items.count else { return nil }
+        c.queryItems = kept.isEmpty ? nil : kept
+        return c.url
+    }
+
     static func from(input: String) -> URL {
         if input.contains("://"), let u = URL(string: input) { return u }
         if !input.contains(" "), input.contains("."), let u = URL(string: "https://" + input) { return u }

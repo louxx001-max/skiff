@@ -52,19 +52,41 @@ final class BookmarkStore: ObservableObject {
     }
 }
 
+/// Site icon loaded from the site itself (apple-touch-icon, then favicon.ico), so no
+/// third party learns which sites are bookmarked. Falls back to the first letter.
 struct Favicon: View {
     let url: URL
     var size: CGFloat = 28
+    @State private var attempt = 0
+
+    private var candidates: [URL] {
+        guard let host = url.host else { return [] }
+        return ["apple-touch-icon.png", "favicon.ico"].compactMap { URL(string: "https://\(host)/\($0)") }
+    }
 
     var body: some View {
-        AsyncImage(url: URL(string: "https://www.google.com/s2/favicons?sz=128&domain=\(url.host ?? "")")) { image in
-            image.resizable().scaledToFit()
-        } placeholder: {
-            Text(String((url.host ?? "?").replacingOccurrences(of: "www.", with: "").prefix(1)).uppercased())
-                .font(.system(size: size * 0.5, weight: .bold))
-                .foregroundStyle(.secondary)
+        Group {
+            if attempt < candidates.count {
+                AsyncImage(url: candidates[attempt]) { phase in
+                    switch phase {
+                    case .success(let image): image.resizable().scaledToFit()
+                    case .failure: letter.onAppear { attempt += 1 }
+                    default: letter
+                    }
+                }
+                .id(attempt)
+            } else {
+                letter
+            }
         }
         .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.2))
+    }
+
+    private var letter: some View {
+        Text(String((url.host ?? "?").replacingOccurrences(of: "www.", with: "").prefix(1)).uppercased())
+            .font(.system(size: size * 0.5, weight: .bold))
+            .foregroundStyle(.secondary)
     }
 }
 

@@ -19,7 +19,7 @@ struct BrowserView: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                if tab.url == nil { StartPage { tab.load($0) } }
+                if tab.url == nil { StartPage(isPrivate: tab.isPrivate) { tab.load($0) } }
                 WebView(webView: tab.webView)
                     .opacity(tab.url == nil ? 0 : 1)
                 if tab.isLoading {
@@ -72,8 +72,9 @@ struct BrowserView: View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search or enter address", text: $address)
+                    Image(systemName: tab.isPrivate ? "eye.slash" : "magnifyingglass")
+                        .foregroundStyle(tab.isPrivate ? AnyShapeStyle(.purple) : AnyShapeStyle(.secondary))
+                    TextField(tab.isPrivate ? "Private search or address" : "Search or enter address", text: $address)
                         .keyboardType(.webSearch)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -97,7 +98,8 @@ struct BrowserView: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 44)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .background(tab.isPrivate ? Color.purple.opacity(0.18) : Color(.secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 12))
                 if editing {
                     Button("Cancel", action: cancel)
                 }
@@ -150,14 +152,22 @@ struct BrowserView: View {
 
 struct StartPage: View {
     @EnvironmentObject private var bookmarks: BookmarkStore
+    var isPrivate = false
     let open: (URL) -> Void
 
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
-                Text("Skiff")
-                    .font(.system(size: 44, weight: .bold, design: .rounded))
-                    .padding(.top, 80)
+                VStack(spacing: 6) {
+                    Text("Skiff")
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
+                    if isPrivate {
+                        Label("Private: nothing is saved after you close this tab", systemImage: "eye.slash")
+                            .font(.footnote)
+                            .foregroundStyle(.purple)
+                    }
+                }
+                .padding(.top, 80)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 18) {
                     ForEach(bookmarks.items) { b in
                         Button { open(b.url) } label: {
