@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 import LocalAuthentication
 
 struct Bookmark: Codable, Identifiable, Hashable {
@@ -11,6 +12,8 @@ struct Bookmark: Codable, Identifiable, Hashable {
     var tags: [String] = []
     /// Set once the site name and page keywords have been added as tags.
     var autoTagged = false
+    /// The page is gone (404, redirected to the site's home page, or says the video was removed).
+    var dead = false
 
     init(title: String, url: URL, isPrivate: Bool = false) {
         self.title = title
@@ -26,6 +29,7 @@ struct Bookmark: Codable, Identifiable, Hashable {
         isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         autoTagged = try c.decodeIfPresent(Bool.self, forKey: .autoTagged) ?? false
+        dead = try c.decodeIfPresent(Bool.self, forKey: .dead) ?? false
     }
 
     /// True when every word of the query appears in the title, site or tags.
@@ -78,6 +82,9 @@ final class BookmarkStore: ObservableObject {
     private static let file = Thumbs.dir.deletingLastPathComponent().appendingPathComponent("bookmarks.json")
 
     init() {
+        defer {
+            PageRenderer.shared.onResult = { [weak self] id, result in self?.applyRendered(id, result) }
+        }
         if let data = try? Data(contentsOf: Self.file),
            let saved = try? JSONDecoder().decode([Bookmark].self, from: data) {
             items = saved
@@ -152,7 +159,7 @@ final class BookmarkStore: ObservableObject {
     /// Fetches whatever private bookmarks are still missing (preview, auto tags, title),
     /// e.g. after an update or relaunch interrupted an import. Tried once per launch.
     func fetchMissingPreviews() {
-        let missing = hidden.filter { (!Thumbs.exists($0.id) || !$0.autoTagged) && !attempted.contains($0.id) }
+        let missing = hidden.filter { !$0.dead && (!Thumbs.exists($0.id) || !$0.autoTagged) && !attempted.contains($0.id) }
         fetchDetails(missing.map(\.id), titles: false)
     }
 
@@ -206,8 +213,16 @@ final class BookmarkStore: ObservableObject {
                     }
                     for await (id, page, image) in group {
                         self.pendingFetches -= 1
-                        if let page, let i = self.items.firstIndex(where: { $0.id == id }) {
+                        guard let i = self.items.firstIndex(where: { $0.id == id }) else { continue }
+                        // Blocked, script-built or image-less pages get a second try in a real web view.
+                        if self.items[i].isPrivate, !(page?.dead ?? false),
+                           page == nil || (image == nil && previews && (force || !Thumbs.exists(id))) {
+                            self.pendingFetches += 1
+                            PageRenderer.shared.enqueue(id, self.items[i].url)
+                        }
+                        if let page {
                             var b = self.items[i]
+                            b.dead = page.dead
                             if let title = page.title, titles || b.title == b.url.host { b.title = title }
                             if b.isPrivate, !b.autoTagged {
                                 b.tags += Self.autoTags(b.url, page.keywords).filter { !b.tags.contains($0) }
@@ -225,7 +240,28 @@ final class BookmarkStore: ObservableObject {
         }
     }
 
+    private func applyRendered(_ id: UUID, _ result: PageRenderer.Result) {
+        pendingFetches = max(0, pendingFetches - 1)
+        if let i = items.firstIndex(where: { $0.id == id }) {
+            var b = items[i]
+            if result.dead { b.dead = true }
+            if let title = result.title, !title.isEmpty, b.title == b.url.host { b.title = title }
+            if !result.dead, !b.autoTagged {
+                b.tags += Self.autoTags(b.url, result.keywords).filter { !b.tags.contains($0) }
+                b.autoTagged = true
+            }
+            items[i] = b
+        }
+        if let image = result.image {
+            Thumbs.save(image, for: id)
+            thumbVersion += 1
+        }
+    }
+
+    var deadIDs: Set<UUID> { Set(hidden.filter(\.dead).map(\.id)) }
+
     struct Page {
+        var dead = false
         var title: String?
         var image: URL?
         var keywords: [String]
@@ -254,9 +290,16 @@ final class BookmarkStore: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                      forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        guard let (data, response) = try? await session.data(for: req) else { return nil }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if [404, 410].contains(status) { return Page(dead: true, keywords: []) }
+        guard (200..<400).contains(status) else { return nil }  // bot check / age gate: try the web view
+        // A video link that lands on the site's front page usually means the video was taken down.
+        let landedOnRoot = ["", "/"].contains(response.url?.path ?? "/") && !["", "/"].contains(url.path)
         let head = data.prefix(400_000)
         guard let html = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
+        let gone = landedOnRoot || html.range(of: PageRenderer.removedPattern,
+                                              options: [.regularExpression, .caseInsensitive]) != nil
         // Every content="…" for property/name="<name>", in either attribute order.
         func metas(_ name: String) -> [String] {
             [
@@ -273,7 +316,7 @@ final class BookmarkStore: ObservableObject {
         let keywords = (["og:video:tag", "video:tag", "article:tag"].flatMap(metas)
             + (meta("keywords")?.split(separator: ",").map(String.init) ?? []))
             .map(decodeEntities)
-        return Page(title: title?.isEmpty == false ? title : nil, image: image, keywords: keywords)
+        return Page(dead: gone, title: title?.isEmpty == false ? title : nil, image: image, keywords: keywords)
     }
 
     private static func allCaptures(_ pattern: String, in s: String) -> [String] {
@@ -376,6 +419,7 @@ struct BookmarksView: View {
     @State private var tagging: Set<UUID>?
     @State private var tagText = ""
     @State private var confirmDelete = false
+    @State private var confirmRemoveDead = false
 
     private var visible: [Bookmark] {
         query.isEmpty ? bookmarks.hidden : bookmarks.hidden.filter { $0.matches(query) }
@@ -449,6 +493,10 @@ struct BookmarksView: View {
                     selected = []
                     selecting = false
                 }
+            }
+            .confirmationDialog("Remove \(bookmarks.deadIDs.count) links that no longer work?",
+                                isPresented: $confirmRemoveDead, titleVisibility: .visible) {
+                Button("Remove", role: .destructive) { bookmarks.remove(ids: bookmarks.deadIDs) }
             }
         }
         .onChange(of: showPrivate) { if $0, !unlocked { unlock() } }
@@ -534,6 +582,19 @@ struct BookmarksView: View {
 
     private var privateGrid: some View {
         ScrollView {
+            if !bookmarks.deadIDs.isEmpty {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("\(bookmarks.deadIDs.count) link\(bookmarks.deadIDs.count == 1 ? "" : "s") don't work anymore")
+                        .font(.footnote)
+                    Spacer()
+                    Button("Remove") { confirmRemoveDead = true }.font(.footnote.bold())
+                }
+                .padding(10)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+            }
             if bookmarks.pendingFetches > 0 {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -554,6 +615,16 @@ struct BookmarksView: View {
                         }
                     } label: {
                         ThumbView(id: b.id, version: bookmarks.thumbVersion)
+                            .overlay {
+                                if b.dead {
+                                    Text("Unavailable")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(.red.opacity(0.85), in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                            }
                             .overlay(alignment: .bottomLeading) {
                                 if !b.tags.isEmpty {
                                     Text(b.tags.joined(separator: " · "))
