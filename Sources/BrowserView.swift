@@ -70,33 +70,38 @@ struct BrowserView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search or enter address", text: $address)
-                    .keyboardType(.webSearch)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .multilineTextAlignment(editing ? .leading : .center)
-                    .focused($editing)
-                    .onSubmit(go)
-                if editing, !address.isEmpty {
-                    Button { address = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .foregroundStyle(.secondary)
-                } else if !editing, let url = tab.url {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        bookmarks.toggle(title: tab.title, url: url)
-                    } label: { Image(systemName: bookmarks.contains(url) ? "star.fill" : "star") }
-                        .foregroundStyle(bookmarks.contains(url) ? .yellow : .accentColor)
-                    Button {
-                        if tab.isLoading { tab.webView.stopLoading() } else { tab.webView.reload() }
-                    } label: { Image(systemName: tab.isLoading ? "xmark" : "arrow.clockwise") }
+            HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search or enter address", text: $address)
+                        .keyboardType(.webSearch)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .multilineTextAlignment(editing ? .leading : .center)
+                        .focused($editing)
+                        .onSubmit(go)
+                    if editing, !address.isEmpty {
+                        Button { address = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .foregroundStyle(.secondary)
+                    } else if !editing, let url = tab.url {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            bookmarks.toggle(title: tab.title, url: url)
+                        } label: { Image(systemName: bookmarks.contains(url) ? "star.fill" : "star") }
+                            .foregroundStyle(bookmarks.contains(url) ? .yellow : .accentColor)
+                        Button {
+                            if tab.isLoading { tab.webView.stopLoading() } else { tab.webView.reload() }
+                        } label: { Image(systemName: tab.isLoading ? "xmark" : "arrow.clockwise") }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                if editing {
+                    Button("Cancel", action: cancel)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
 
             if !editing {
                 HStack {
@@ -114,8 +119,6 @@ struct BrowserView: View {
                     Spacer()
                     Button { showBookmarks = true } label: { Image(systemName: "book") }
                     Spacer()
-                    Button { store.newTab() } label: { Image(systemName: "plus") }
-                    Spacer()
                     Button {
                         store.tabs.forEach { $0.captureSnapshot() }
                         showTabs = true
@@ -129,6 +132,12 @@ struct BrowserView: View {
         .padding(.top, 10)
         .padding(.bottom, 4)
         .background(.bar)
+    }
+
+    /// Leaves the address bar; an untouched new tab is closed so you land back where you were.
+    private func cancel() {
+        editing = false
+        if tab.url == nil, store.tabs.count > 1 { store.close(tab) }
     }
 
     private func go() {
