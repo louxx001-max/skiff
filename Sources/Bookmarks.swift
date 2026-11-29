@@ -9,6 +9,8 @@ struct Bookmark: Codable, Identifiable, Hashable {
     var isPrivate = false
     /// Lower-case category tags, used to filter and search the private grid.
     var tags: [String] = []
+    /// Set once the site name and page keywords have been added as tags.
+    var autoTagged = false
 
     init(title: String, url: URL, isPrivate: Bool = false) {
         self.title = title
@@ -23,6 +25,7 @@ struct Bookmark: Codable, Identifiable, Hashable {
         url = try c.decode(URL.self, forKey: .url)
         isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
         tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        autoTagged = try c.decodeIfPresent(Bool.self, forKey: .autoTagged) ?? false
     }
 
     /// True when every word of the query appears in the title, site or tags.
@@ -146,15 +149,11 @@ final class BookmarkStore: ObservableObject {
         if let i = items.firstIndex(where: { $0.id == b.id }) { items[i].title = title }
     }
 
-    /// Fetches previews for private bookmarks that don't have one yet (e.g. after an
-    /// update or relaunch interrupted an import). Each page is tried once per launch.
+    /// Fetches whatever private bookmarks are still missing (preview, auto tags, title),
+    /// e.g. after an update or relaunch interrupted an import. Tried once per launch.
     func fetchMissingPreviews() {
-        let missing = hidden.filter { !Thumbs.exists($0.id) && !attempted.contains($0.id) }
-        // Titles still equal to the bare host were never fetched either.
-        let untitled = Set(missing.filter { $0.title == $0.url.host }.map(\.id))
-        let titled = missing.filter { !untitled.contains($0.id) }.map(\.id)
-        fetchDetails(Array(untitled), titles: true)
-        fetchDetails(titled, titles: false)
+        let missing = hidden.filter { (!Thumbs.exists($0.id) || !$0.autoTagged) && !attempted.contains($0.id) }
+        fetchDetails(missing.map(\.id), titles: false)
     }
 
     /// Saves a screenshot as the preview unless the page's own preview image already arrived.
@@ -181,8 +180,10 @@ final class BookmarkStore: ObservableObject {
         return (added.count, skipped)
     }
 
-    /// Fetches page titles and, for private bookmarks, the page's preview image (og:image).
-    func fetchDetails(_ ids: [UUID], titles: Bool, previews: Bool = true) {
+    /// Fetches page titles and, for private bookmarks, the page's preview image (og:image)
+    /// and auto tags. Titles still equal to the bare host are always filled in. An existing
+    /// preview is only replaced when `force` is set (Reload Preview).
+    func fetchDetails(_ ids: [UUID], titles: Bool, previews: Bool = true, force: Bool = false) {
         let targets = ids.compactMap { id in items.first { $0.id == id } }
         guard !targets.isEmpty else { return }
         attempted.formUnion(ids)
@@ -190,22 +191,29 @@ final class BookmarkStore: ObservableObject {
         Task { @MainActor in
             for start in stride(from: 0, to: targets.count, by: 6) {
                 let chunk = targets[start..<min(start + 6, targets.count)]
-                await withTaskGroup(of: (UUID, String?, UIImage?).self) { group in
+                await withTaskGroup(of: (UUID, Page?, UIImage?).self) { group in
                     for b in chunk {
+                        let wantImage = previews && (force || !Thumbs.exists(b.id))
                         group.addTask { [session] in
                             let page = await BookmarkStore.fetchPage(b.url, session)
                             var image: UIImage?
-                            if previews, let src = page?.image,
+                            if wantImage, let src = page?.image,
                                let (data, _) = try? await session.data(from: src) {
                                 image = UIImage(data: data)
                             }
-                            return (b.id, page?.title, image)
+                            return (b.id, page, image)
                         }
                     }
-                    for await (id, title, image) in group {
+                    for await (id, page, image) in group {
                         self.pendingFetches -= 1
-                        if titles, let title, let i = self.items.firstIndex(where: { $0.id == id }) {
-                            self.items[i].title = title
+                        if let page, let i = self.items.firstIndex(where: { $0.id == id }) {
+                            var b = self.items[i]
+                            if let title = page.title, titles || b.title == b.url.host { b.title = title }
+                            if b.isPrivate, !b.autoTagged {
+                                b.tags += Self.autoTags(b.url, page.keywords).filter { !b.tags.contains($0) }
+                                b.autoTagged = true
+                            }
+                            self.items[i] = b
                         }
                         if let image {
                             Thumbs.save(image, for: id)
@@ -217,29 +225,62 @@ final class BookmarkStore: ObservableObject {
         }
     }
 
-    private static func fetchPage(_ url: URL, _ session: URLSession) async -> (title: String?, image: URL?)? {
+    struct Page {
+        var title: String?
+        var image: URL?
+        var keywords: [String]
+    }
+
+    private static let filler: Set<String> = [
+        "porn", "porno", "sex", "xxx", "video", "videos", "free", "hd", "tube", "movie", "movies",
+        "clip", "clips", "online", "watch", "new", "best", "hot", "full", "sexy", "adult", "mobile",
+    ]
+
+    /// Site name (xvideos.com → xvideos) plus up to six of the page's own tags/keywords.
+    static func autoTags(_ url: URL, _ keywords: [String]) -> [String] {
+        var tags: [String] = []
+        let parts = (url.host ?? "").lowercased().split(separator: ".")
+        if parts.count >= 2 { tags.append(String(parts[parts.count - 2])) }
+        for k in keywords {
+            let t = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard (3...24).contains(t.count), !filler.contains(t), !tags.contains(t), !t.contains("/") else { continue }
+            tags.append(t)
+            if tags.count >= 7 { break }
+        }
+        return tags
+    }
+
+    private static func fetchPage(_ url: URL, _ session: URLSession) async -> Page? {
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                      forHTTPHeaderField: "User-Agent")
         guard let (data, _) = try? await session.data(for: req) else { return nil }
         let head = data.prefix(400_000)
         guard let html = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
-        func meta(_ name: String) -> String? {
-            // Matches property/name="og:x" content="…" in either attribute order.
-            for pattern in [
+        // Every content="…" for property/name="<name>", in either attribute order.
+        func metas(_ name: String) -> [String] {
+            [
                 #"<meta[^>]+(?:property|name)\s*=\s*["']\#(name)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
                 #"<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["']\#(name)["']"#,
-            ] {
-                if let v = firstCapture(pattern, in: html) { return v }
-            }
-            return nil
+            ].flatMap { allCaptures($0, in: html) }
         }
+        func meta(_ name: String) -> String? { metas(name).first }
         let title = (meta("og:title") ?? firstCapture(#"<title[^>]*>([^<]+)</title>"#, in: html))
             .map(decodeEntities)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let image = (meta("og:image") ?? meta("twitter:image"))
             .map(decodeEntities)
             .flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
-        return (title?.isEmpty == false ? title : nil, image)
+        let keywords = (["og:video:tag", "video:tag", "article:tag"].flatMap(metas)
+            + (meta("keywords")?.split(separator: ",").map(String.init) ?? []))
+            .map(decodeEntities)
+        return Page(title: title?.isEmpty == false ? title : nil, image: image, keywords: keywords)
+    }
+
+    private static func allCaptures(_ pattern: String, in s: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap {
+            Range($0.range(at: 1), in: s).map { String(s[$0]) }
+        }
     }
 
     private static func firstCapture(_ pattern: String, in s: String) -> String? {
@@ -573,7 +614,7 @@ struct BookmarksView: View {
                         Button { tagText = b.tags.joined(separator: ", "); tagging = [b.id] } label: {
                             Label("Tags", systemImage: "tag")
                         }
-                        Button { bookmarks.fetchDetails([b.id], titles: false) } label: {
+                        Button { bookmarks.fetchDetails([b.id], titles: false, force: true) } label: {
                             Label("Reload Preview", systemImage: "photo")
                         }
                         Button(role: .destructive) { bookmarks.remove(b) } label: { Label("Delete", systemImage: "trash") }
