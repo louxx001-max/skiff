@@ -27,6 +27,21 @@ struct BrowserView: View {
                 }
             }
             .overlay(alignment: .bottom) { blockedBanner }
+            .overlay(alignment: .bottom) {
+                if let message = store.toast {
+                    Text(message)
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(10)
+                        .transition(.opacity)
+                        .task(id: message) {
+                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            withAnimation { store.toast = nil }
+                        }
+                }
+            }
             bottomBar
         }
         .background {

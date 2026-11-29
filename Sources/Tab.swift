@@ -22,6 +22,8 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
     private var shown = false
     private var bypassNext = false
     private var observers: [NSKeyValueObservation] = []
+    /// Set by TabStore so link menus can open background tabs and bookmark links.
+    weak var store: TabStore?
 
     init(url: URL? = nil, ruleList: WKContentRuleList? = nil, deferLoad: Bool = false, isPrivate: Bool = false) {
         self.isPrivate = isPrivate
@@ -125,6 +127,30 @@ final class Tab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate,
         }
     }
 
+    // Long-press menu on links.
+    func webView(_ webView: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+                 completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
+        guard let link = elementInfo.linkURL, ["http", "https"].contains(link.scheme ?? "") else {
+            return completionHandler(nil)
+        }
+        completionHandler(UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(title: link.host ?? "", children: [
+                UIAction(title: "Open in New Tab", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                    self?.store?.openInBackground(link, isPrivate: self?.isPrivate ?? false)
+                },
+                UIAction(title: "Open in Private Tab", image: UIImage(systemName: "eye.slash")) { _ in
+                    self?.store?.openInBackground(link, isPrivate: true)
+                },
+                UIAction(title: "Bookmark Link", image: UIImage(systemName: "star")) { _ in
+                    self?.store?.bookmarkLink?(link)
+                },
+                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.url = link
+                },
+            ])
+        })
+    }
+
     // target="_blank" links open in the same tab; script-opened windows are blocked.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -164,6 +190,10 @@ enum AdBlock {
 final class TabStore: ObservableObject {
     @Published var tabs: [Tab] = []
     @Published var currentID = UUID()
+    /// Short confirmation shown over the page, e.g. after opening a link in the background.
+    @Published var toast: String?
+    /// Saves a link to bookmarks; wired up by the app to BookmarkStore.
+    var bookmarkLink: ((URL) -> Void)?
     private var ruleList: WKContentRuleList?
     private var rulesReady = false
     private let key = "openTabs"
@@ -172,6 +202,7 @@ final class TabStore: ObservableObject {
         let saved = (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap(URL.init(string:))
         tabs = saved.map { Tab(url: $0, deferLoad: true) }
         if tabs.isEmpty { tabs.append(Tab()) }
+        tabs.forEach { $0.store = self }
         currentID = tabs.last!.id
         AdBlock.load { [weak self] list in
             guard let self else { return }
@@ -186,8 +217,18 @@ final class TabStore: ObservableObject {
     func newTab(_ url: URL? = nil, isPrivate: Bool = false) {
         // Tabs made before the rules finish compiling get them in AdBlock.load's callback.
         let tab = Tab(url: url, ruleList: ruleList, deferLoad: !rulesReady, isPrivate: isPrivate)
+        tab.store = self
         tabs.append(tab)
         currentID = tab.id
+    }
+
+    /// Adds a tab right after the current one without switching to it; it loads when opened.
+    func openInBackground(_ url: URL, isPrivate: Bool) {
+        let tab = Tab(url: url, ruleList: ruleList, deferLoad: true, isPrivate: isPrivate)
+        tab.store = self
+        let index = (tabs.firstIndex { $0.id == currentID } ?? tabs.count - 1) + 1
+        tabs.insert(tab, at: index)
+        toast = isPrivate ? "Opened in private tab" : "Opened in new tab"
     }
 
     func close(_ tab: Tab) {

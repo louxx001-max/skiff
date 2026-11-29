@@ -12,6 +12,12 @@ struct SkiffApp: App {
                 .id(store.current.id)
                 .environmentObject(store)
                 .environmentObject(bookmarks)
+                .onAppear {
+                    store.bookmarkLink = { [weak bookmarks] url in
+                        bookmarks?.toggle(title: "", url: url, isPrivate: true)
+                        store.toast = "Bookmarked"
+                    }
+                }
                 // Hide private tabs from the app-switcher snapshot.
                 .overlay {
                     if phase != .active, store.current.isPrivate {
