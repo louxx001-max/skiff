@@ -12,6 +12,12 @@ struct SkiffApp: App {
                 .id(store.current.id)
                 .environmentObject(store)
                 .environmentObject(bookmarks)
+                // Hide private tabs from the app-switcher snapshot.
+                .overlay {
+                    if phase != .active, store.current.isPrivate {
+                        Rectangle().fill(.ultraThickMaterial).ignoresSafeArea()
+                    }
+                }
         }
         .onChange(of: phase) { if $0 != .active { store.save() } }
     }

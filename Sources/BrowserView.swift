@@ -41,7 +41,11 @@ struct BrowserView: View {
         .onChange(of: editing) { address = $0 ? (tab.url?.absoluteString ?? "") : (tab.url?.host ?? "") }
         .onChange(of: tab.url) { if !editing { address = $0?.host ?? "" } }
         .sheet(isPresented: $showTabs) { TabsView() }
-        .sheet(isPresented: $showBookmarks) { BookmarksView { tab.load($0) } }
+        .sheet(isPresented: $showBookmarks) {
+            BookmarksView { url, isPrivate in
+                if isPrivate, !tab.isPrivate { store.newTab(url, isPrivate: true) } else { tab.load(url) }
+            }
+        }
     }
 
     @ViewBuilder private var blockedBanner: some View {
@@ -88,7 +92,13 @@ struct BrowserView: View {
                     } else if !editing, let url = tab.url {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            bookmarks.toggle(title: tab.title, url: url)
+                            if let added = bookmarks.toggle(title: tab.title, url: url, isPrivate: tab.isPrivate),
+                           added.isPrivate {
+                            // Screenshot as a fallback preview in case the page has no og:image.
+                            tab.webView.takeSnapshot(with: nil) { image, _ in
+                                if let image { bookmarks.setFallbackThumb(image, for: added.id) }
+                            }
+                        }
                         } label: { Image(systemName: bookmarks.contains(url) ? "star.fill" : "star") }
                             .foregroundStyle(bookmarks.contains(url) ? .yellow : .accentColor)
                         Button {
@@ -169,7 +179,7 @@ struct StartPage: View {
                 }
                 .padding(.top, 80)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 18) {
-                    ForEach(bookmarks.items) { b in
+                    ForEach(bookmarks.regular) { b in
                         Button { open(b.url) } label: {
                             VStack(spacing: 6) {
                                 Favicon(url: b.url, size: 30)

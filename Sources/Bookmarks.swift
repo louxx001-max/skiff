@@ -1,14 +1,62 @@
 import SwiftUI
+import LocalAuthentication
 
 struct Bookmark: Codable, Identifiable, Hashable {
     var id = UUID()
     var title: String
     var url: URL
+    /// Kept in the Face ID–locked section, opened in private tabs, never on the start page.
+    var isPrivate = false
+
+    init(title: String, url: URL, isPrivate: Bool = false) {
+        self.title = title
+        self.url = url
+        self.isPrivate = isPrivate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        url = try c.decode(URL.self, forKey: .url)
+        isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+    }
+}
+
+/// Preview stills for private bookmarks, stored on-device with file protection.
+enum Thumbs {
+    static let dir: URL = {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("thumbs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    static func file(_ id: UUID) -> URL { dir.appendingPathComponent(id.uuidString + ".jpg") }
+    static func exists(_ id: UUID) -> Bool { FileManager.default.fileExists(atPath: file(id).path) }
+    static func load(_ id: UUID) -> UIImage? { UIImage(contentsOfFile: file(id).path) }
+    static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
+
+    static func save(_ image: UIImage, for id: UUID) {
+        let width: CGFloat = 480
+        let scale = min(1, width / max(image.size.width, 1))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        try? small.jpegData(compressionQuality: 0.75)?.write(to: file(id), options: .completeFileProtection)
+    }
 }
 
 final class BookmarkStore: ObservableObject {
     @Published var items: [Bookmark] = [] { didSet { save() } }
+    /// Bumped when a thumbnail file changes so grid cells reload it.
+    @Published var thumbVersion = 0
     private let key = "bookmarks"
+    // Ephemeral: page fetches for titles/previews leave no cookies or cache behind.
+    private let session = URLSession(configuration: .ephemeral)
 
     init() {
         if let data = UserDefaults.standard.data(forKey: key),
@@ -23,13 +71,126 @@ final class BookmarkStore: ObservableObject {
         }
     }
 
+    var regular: [Bookmark] { items.filter { !$0.isPrivate } }
+    var hidden: [Bookmark] { items.filter { $0.isPrivate } }
+
     func contains(_ url: URL?) -> Bool { find(url) != nil }
 
-    /// Adds the page, or removes it if it's already saved.
-    func toggle(title: String, url: URL) {
-        if let i = find(url) { items.remove(at: i) } else {
-            items.append(Bookmark(title: title.isEmpty ? (url.host ?? url.absoluteString) : title, url: url))
+    /// Adds the page, or removes it if it's already saved. Returns the new bookmark when one was added.
+    @discardableResult
+    func toggle(title: String, url: URL, isPrivate: Bool = false) -> Bookmark? {
+        if let i = find(url) {
+            remove(items[i])
+            return nil
         }
+        let b = Bookmark(title: title.isEmpty ? (url.host ?? url.absoluteString) : title, url: url, isPrivate: isPrivate)
+        items.append(b)
+        if isPrivate { fetchDetails([b.id], titles: false) }
+        return b
+    }
+
+    func remove(_ b: Bookmark) {
+        items.removeAll { $0.id == b.id }
+        Thumbs.delete(b.id)
+    }
+
+    func rename(_ b: Bookmark, to title: String) {
+        if let i = items.firstIndex(where: { $0.id == b.id }) { items[i].title = title }
+    }
+
+    /// Saves a screenshot as the preview unless the page's own preview image already arrived.
+    func setFallbackThumb(_ image: UIImage, for id: UUID) {
+        guard !Thumbs.exists(id) else { return }
+        Thumbs.save(image, for: id)
+        thumbVersion += 1
+    }
+
+    /// Adds every link found in pasted text. Returns (added, skipped as duplicates).
+    func importLinks(from text: String, isPrivate: Bool) -> (Int, Int) {
+        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        let range = NSRange(text.startIndex..., in: text)
+        let urls = (detector?.matches(in: text, range: range) ?? []).compactMap(\.url)
+            .filter { ["http", "https"].contains($0.scheme?.lowercased() ?? "") }
+        var added: [Bookmark] = []
+        var skipped = 0
+        for url in urls {
+            if contains(url) || added.contains(where: { Self.same($0.url, url) }) { skipped += 1; continue }
+            added.append(Bookmark(title: url.host ?? url.absoluteString, url: url, isPrivate: isPrivate))
+        }
+        items.append(contentsOf: added)
+        fetchDetails(added.map(\.id), titles: true, previews: isPrivate)
+        return (added.count, skipped)
+    }
+
+    /// Fetches page titles and, for private bookmarks, the page's preview image (og:image).
+    func fetchDetails(_ ids: [UUID], titles: Bool, previews: Bool = true) {
+        let targets = ids.compactMap { id in items.first { $0.id == id } }
+        guard !targets.isEmpty else { return }
+        Task { @MainActor in
+            for start in stride(from: 0, to: targets.count, by: 6) {
+                let chunk = targets[start..<min(start + 6, targets.count)]
+                await withTaskGroup(of: (UUID, String?, UIImage?).self) { group in
+                    for b in chunk {
+                        group.addTask { [session] in
+                            let page = await BookmarkStore.fetchPage(b.url, session)
+                            var image: UIImage?
+                            if previews, let src = page?.image,
+                               let (data, _) = try? await session.data(from: src) {
+                                image = UIImage(data: data)
+                            }
+                            return (b.id, page?.title, image)
+                        }
+                    }
+                    for await (id, title, image) in group {
+                        if titles, let title, let i = self.items.firstIndex(where: { $0.id == id }) {
+                            self.items[i].title = title
+                        }
+                        if let image {
+                            Thumbs.save(image, for: id)
+                            self.thumbVersion += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func fetchPage(_ url: URL, _ session: URLSession) async -> (title: String?, image: URL?)? {
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        let head = data.prefix(400_000)
+        guard let html = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
+        func meta(_ name: String) -> String? {
+            // Matches property/name="og:x" content="…" in either attribute order.
+            for pattern in [
+                #"<meta[^>]+(?:property|name)\s*=\s*["']\#(name)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+                #"<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["']\#(name)["']"#,
+            ] {
+                if let v = firstCapture(pattern, in: html) { return v }
+            }
+            return nil
+        }
+        let title = (meta("og:title") ?? firstCapture(#"<title[^>]*>([^<]+)</title>"#, in: html))
+            .map(decodeEntities)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let image = (meta("og:image") ?? meta("twitter:image"))
+            .map(decodeEntities)
+            .flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
+        return (title?.isEmpty == false ? title : nil, image)
+    }
+
+    private static func firstCapture(_ pattern: String, in s: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              let r = Range(m.range(at: 1), in: s) else { return nil }
+        return String(s[r])
+    }
+
+    private static func decodeEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&#039;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
     }
 
     private func find(_ url: URL?) -> Int? {
@@ -48,7 +209,9 @@ final class BookmarkStore: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data, forKey: key) }
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
     }
 }
 
@@ -90,51 +253,179 @@ struct Favicon: View {
     }
 }
 
+
 struct BookmarksView: View {
     @EnvironmentObject private var bookmarks: BookmarkStore
     @Environment(\.dismiss) private var dismiss
-    let open: (URL) -> Void
+    @Environment(\.scenePhase) private var phase
+    /// Opens a bookmark; the flag is true for private bookmarks, which open in a private tab.
+    let open: (URL, Bool) -> Void
+    @State private var showPrivate = false
+    @State private var unlocked = false
     @State private var renaming: Bookmark?
     @State private var newTitle = ""
+    @State private var importResult: String?
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(bookmarks.items) { b in
-                    Button { open(b.url); dismiss() } label: {
-                        HStack(spacing: 12) {
-                            Favicon(url: b.url)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(b.title).foregroundStyle(.primary).lineLimit(1)
-                                Text(b.url.host ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                    .swipeActions(edge: .leading) {
-                        Button("Rename") { newTitle = b.title; renaming = b }.tint(.blue)
-                    }
+            Group {
+                if !showPrivate {
+                    regularList
+                } else if unlocked {
+                    privateGrid
+                } else {
+                    lockedView
                 }
-                .onDelete { bookmarks.items.remove(atOffsets: $0) }
-                .onMove { bookmarks.items.move(fromOffsets: $0, toOffset: $1) }
             }
-            .overlay {
-                if bookmarks.items.isEmpty {
-                    Text("Tap ☆ in the address bar to save a page").foregroundStyle(.secondary)
+            .safeAreaInset(edge: .top) {
+                Picker("", selection: $showPrivate) {
+                    Text("Bookmarks").tag(false)
+                    Label("Private", systemImage: "lock.fill").tag(true)
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.bottom, 6)
+                .background(.bar)
             }
             .navigationTitle("Bookmarks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) { EditButton() }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if !showPrivate { EditButton() }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() }.bold() }
+                ToolbarItem(placement: .bottomBar) {
+                    if !showPrivate || unlocked {
+                        PasteButton(payloadType: String.self) { strings in
+                            let (added, skipped) = bookmarks.importLinks(from: strings.joined(separator: "\n"),
+                                                                         isPrivate: showPrivate)
+                            importResult = "Added \(added) link\(added == 1 ? "" : "s")"
+                                + (skipped > 0 ? ", skipped \(skipped) already saved" : "")
+                        }
+                        .labelStyle(.titleAndIcon)
+                    }
+                }
+            }
+            .alert(importResult ?? "", isPresented: Binding(get: { importResult != nil },
+                                                            set: { if !$0 { importResult = nil } })) {
+                Button("OK", role: .cancel) {}
             }
             .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
                 TextField("Name", text: $newTitle)
-                Button("Save") {
-                    if let r = renaming, let i = bookmarks.items.firstIndex(of: r) { bookmarks.items[i].title = newTitle }
-                }
+                Button("Save") { if let r = renaming { bookmarks.rename(r, to: newTitle) } }
                 Button("Cancel", role: .cancel) {}
             }
         }
+        .onChange(of: showPrivate) { if $0, !unlocked { unlock() } }
+        .onChange(of: phase) { if $0 != .active { unlocked = false } }
+        // Keep the private grid out of the app-switcher snapshot.
+        .overlay {
+            if showPrivate, phase != .active {
+                Rectangle().fill(.ultraThickMaterial).ignoresSafeArea()
+            }
+        }
+    }
+
+    private var regularList: some View {
+        List {
+            ForEach(bookmarks.regular) { b in
+                Button { open(b.url, false); dismiss() } label: {
+                    HStack(spacing: 12) {
+                        Favicon(url: b.url)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(b.title).foregroundStyle(.primary).lineLimit(1)
+                            Text(b.url.host ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
+                .swipeActions(edge: .leading) {
+                    Button("Rename") { newTitle = b.title; renaming = b }.tint(.blue)
+                }
+            }
+            .onDelete { offsets in
+                let list = bookmarks.regular
+                offsets.map { list[$0] }.forEach(bookmarks.remove)
+            }
+            .onMove { from, to in
+                // Reorder within the regular bookmarks, leaving private ones where they are.
+                var list = bookmarks.regular
+                list.move(fromOffsets: from, toOffset: to)
+                bookmarks.items = list + bookmarks.hidden
+            }
+        }
+        .overlay {
+            if bookmarks.regular.isEmpty {
+                Text("Tap ☆ in the address bar to save a page").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var privateGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                ForEach(bookmarks.hidden) { b in
+                    Button { open(b.url, true); dismiss() } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ThumbView(id: b.id, version: bookmarks.thumbVersion)
+                            Text(b.title)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button { newTitle = b.title; renaming = b } label: { Label("Rename", systemImage: "pencil") }
+                        Button { bookmarks.fetchDetails([b.id], titles: false) } label: {
+                            Label("Reload Preview", systemImage: "photo")
+                        }
+                        Button(role: .destructive) { bookmarks.remove(b) } label: { Label("Delete", systemImage: "trash") }
+                    }
+                }
+            }
+            .padding()
+        }
+        .overlay {
+            if bookmarks.hidden.isEmpty {
+                Text("Copy links, then tap Paste below.\nOr ★ a page in a private tab.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var lockedView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.secondary)
+            Button("Unlock", action: unlock).buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func unlock() {
+        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show private bookmarks") { ok, _ in
+            DispatchQueue.main.async { unlocked = ok }
+        }
+    }
+}
+
+struct ThumbView: View {
+    let id: UUID
+    let version: Int
+    @State private var image: UIImage?
+
+    var body: some View {
+        Color(.secondarySystemBackground)
+            .aspectRatio(16 / 9, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "play.rectangle").font(.title).foregroundStyle(.tertiary)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .task(id: version) { image = Thumbs.load(id) }
     }
 }
