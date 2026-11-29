@@ -265,6 +265,7 @@ struct BookmarksView: View {
     @State private var renaming: Bookmark?
     @State private var newTitle = ""
     @State private var importResult: String?
+    @AppStorage("privateColumns") private var privateColumns = 1
 
     var body: some View {
         NavigationStack {
@@ -291,7 +292,13 @@ struct BookmarksView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if !showPrivate { EditButton() }
+                    if !showPrivate {
+                        EditButton()
+                    } else if unlocked {
+                        Button { privateColumns = privateColumns == 1 ? 2 : 1 } label: {
+                            Image(systemName: privateColumns == 1 ? "square.grid.2x2" : "rectangle.grid.1x2")
+                        }
+                    }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() }.bold() }
                 ToolbarItem(placement: .bottomBar) {
@@ -362,21 +369,13 @@ struct BookmarksView: View {
 
     private var privateGrid: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 16) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: privateColumns), spacing: 8) {
                 ForEach(bookmarks.hidden) { b in
                     Button { open(b.url, true); dismiss() } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ThumbView(id: b.id, version: bookmarks.thumbVersion)
-                            Text(b.title)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
+                        ThumbView(id: b.id, version: bookmarks.thumbVersion)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button { newTitle = b.title; renaming = b } label: { Label("Rename", systemImage: "pencil") }
                         Button { bookmarks.fetchDetails([b.id], titles: false) } label: {
                             Label("Reload Preview", systemImage: "photo")
                         }
@@ -384,7 +383,7 @@ struct BookmarksView: View {
                     }
                 }
             }
-            .padding()
+            .padding(8)
         }
         .overlay {
             if bookmarks.hidden.isEmpty {
