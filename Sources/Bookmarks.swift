@@ -199,6 +199,14 @@ final class BookmarkStore: ObservableObject {
         fetchDetails(missing.map(\.id), titles: false)
     }
 
+    /// Pull-to-refresh: forget this launch's attempts (e.g. after turning a VPN on) and try
+    /// every bookmark still missing a preview or tags again.
+    func retryMissing() {
+        attempted.subtract(hidden.map(\.id))
+        PageRenderer.shared.forgetAttempts()
+        fetchMissingPreviews()
+    }
+
     /// Saves a screenshot as the preview unless the page's own preview image already arrived.
     func setFallbackThumb(_ image: UIImage, for id: UUID) {
         guard !Thumbs.exists(id) else { return }
@@ -653,6 +661,7 @@ struct BookmarksView: View {
             }
         }
         .onAppear { bookmarks.fetchMissingPreviews() }
+        .refreshable { bookmarks.retryMissing() }
         .overlay {
             if bookmarks.hidden.isEmpty {
                 Text("Copy links, then tap Paste below.\nOr ★ a page in a private tab.")

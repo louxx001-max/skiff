@@ -38,6 +38,11 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
         next()
     }
 
+    /// Allows queued-before pages to be tried again (pull-to-refresh).
+    func forgetAttempts() {
+        queued = Set(queue.map(\.id) + [current?.id].compactMap { $0 })
+    }
+
     private func next() {
         guard current == nil else { return }
         guard !queue.isEmpty else {
