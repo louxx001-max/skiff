@@ -10,8 +10,10 @@ struct WebView: UIViewRepresentable {
 struct BrowserView: View {
     @ObservedObject var tab: Tab
     @EnvironmentObject private var store: TabStore
+    @EnvironmentObject private var bookmarks: BookmarkStore
     @State private var address = ""
     @State private var showTabs = false
+    @State private var showBookmarks = false
     @FocusState private var editing: Bool
 
     var body: some View {
@@ -39,6 +41,7 @@ struct BrowserView: View {
         .onChange(of: editing) { address = $0 ? (tab.url?.absoluteString ?? "") : (tab.url?.host ?? "") }
         .onChange(of: tab.url) { if !editing { address = $0?.host ?? "" } }
         .sheet(isPresented: $showTabs) { TabsView() }
+        .sheet(isPresented: $showBookmarks) { BookmarksView { tab.load($0) } }
     }
 
     @ViewBuilder private var blockedBanner: some View {
@@ -80,7 +83,12 @@ struct BrowserView: View {
                 if editing, !address.isEmpty {
                     Button { address = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .foregroundStyle(.secondary)
-                } else if !editing, tab.url != nil {
+                } else if !editing, let url = tab.url {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        bookmarks.toggle(title: tab.title, url: url)
+                    } label: { Image(systemName: bookmarks.contains(url) ? "star.fill" : "star") }
+                        .foregroundStyle(bookmarks.contains(url) ? .yellow : .accentColor)
                     Button {
                         if tab.isLoading { tab.webView.stopLoading() } else { tab.webView.reload() }
                     } label: { Image(systemName: tab.isLoading ? "xmark" : "arrow.clockwise") }
@@ -103,6 +111,8 @@ struct BrowserView: View {
                     } else {
                         Image(systemName: "square.and.arrow.up").foregroundStyle(.tertiary)
                     }
+                    Spacer()
+                    Button { showBookmarks = true } label: { Image(systemName: "book") }
                     Spacer()
                     Button { store.newTab() } label: { Image(systemName: "plus") }
                     Spacer()
@@ -130,33 +140,29 @@ struct BrowserView: View {
 }
 
 struct StartPage: View {
+    @EnvironmentObject private var bookmarks: BookmarkStore
     let open: (URL) -> Void
-    private let sites = [
-        ("Google", "https://www.google.com"), ("YouTube", "https://m.youtube.com"),
-        ("Reddit", "https://www.reddit.com"), ("Wikipedia", "https://en.m.wikipedia.org"),
-        ("ESPN", "https://www.espn.com"), ("GitHub", "https://github.com"),
-    ]
 
     var body: some View {
-        VStack(spacing: 28) {
-            Spacer()
-            Text("Skiff").font(.system(size: 44, weight: .bold, design: .rounded))
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 16) {
-                ForEach(sites, id: \.0) { name, link in
-                    Button { open(URL(string: link)!) } label: {
-                        VStack(spacing: 6) {
-                            Text(String(name.prefix(1)))
-                                .font(.title2.bold())
-                                .frame(width: 56, height: 56)
-                                .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
-                            Text(name).font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+            VStack(spacing: 28) {
+                Text("Skiff")
+                    .font(.system(size: 44, weight: .bold, design: .rounded))
+                    .padding(.top, 80)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 18) {
+                    ForEach(bookmarks.items) { b in
+                        Button { open(b.url) } label: {
+                            VStack(spacing: 6) {
+                                Favicon(url: b.url, size: 30)
+                                    .frame(width: 60, height: 60)
+                                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                                Text(b.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 32)
-            Spacer()
-            Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
