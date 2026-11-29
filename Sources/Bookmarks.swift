@@ -54,14 +54,25 @@ final class BookmarkStore: ObservableObject {
     @Published var items: [Bookmark] = [] { didSet { save() } }
     /// Bumped when a thumbnail file changes so grid cells reload it.
     @Published var thumbVersion = 0
+    /// Pages still being fetched; shown as a progress line on the private grid.
+    @Published var pendingFetches = 0
+    /// Ids already tried this launch, so pages without a preview aren't retried in a loop.
+    private var attempted: Set<UUID> = []
     private let key = "bookmarks"
     // Ephemeral: page fetches for titles/previews leave no cookies or cache behind.
     private let session = URLSession(configuration: .ephemeral)
 
+    /// Bookmarks live in a file encrypted whenever the phone is locked (moved out of UserDefaults).
+    private static let file = Thumbs.dir.deletingLastPathComponent().appendingPathComponent("bookmarks.json")
+
     init() {
-        if let data = UserDefaults.standard.data(forKey: key),
+        if let data = try? Data(contentsOf: Self.file),
            let saved = try? JSONDecoder().decode([Bookmark].self, from: data) {
             items = saved
+        } else if let data = UserDefaults.standard.data(forKey: key),
+                  let saved = try? JSONDecoder().decode([Bookmark].self, from: data) {
+            items = saved
+            UserDefaults.standard.removeObject(forKey: key)
         } else {
             items = [
                 ("Google", "https://www.google.com"), ("YouTube", "https://m.youtube.com"),
@@ -98,6 +109,17 @@ final class BookmarkStore: ObservableObject {
         if let i = items.firstIndex(where: { $0.id == b.id }) { items[i].title = title }
     }
 
+    /// Fetches previews for private bookmarks that don't have one yet (e.g. after an
+    /// update or relaunch interrupted an import). Each page is tried once per launch.
+    func fetchMissingPreviews() {
+        let missing = hidden.filter { !Thumbs.exists($0.id) && !attempted.contains($0.id) }
+        // Titles still equal to the bare host were never fetched either.
+        let untitled = Set(missing.filter { $0.title == $0.url.host }.map(\.id))
+        let titled = missing.filter { !untitled.contains($0.id) }.map(\.id)
+        fetchDetails(Array(untitled), titles: true)
+        fetchDetails(titled, titles: false)
+    }
+
     /// Saves a screenshot as the preview unless the page's own preview image already arrived.
     func setFallbackThumb(_ image: UIImage, for id: UUID) {
         guard !Thumbs.exists(id) else { return }
@@ -126,6 +148,8 @@ final class BookmarkStore: ObservableObject {
     func fetchDetails(_ ids: [UUID], titles: Bool, previews: Bool = true) {
         let targets = ids.compactMap { id in items.first { $0.id == id } }
         guard !targets.isEmpty else { return }
+        attempted.formUnion(ids)
+        pendingFetches += targets.count
         Task { @MainActor in
             for start in stride(from: 0, to: targets.count, by: 6) {
                 let chunk = targets[start..<min(start + 6, targets.count)]
@@ -142,6 +166,7 @@ final class BookmarkStore: ObservableObject {
                         }
                     }
                     for await (id, title, image) in group {
+                        self.pendingFetches -= 1
                         if titles, let title, let i = self.items.firstIndex(where: { $0.id == id }) {
                             self.items[i].title = title
                         }
@@ -210,7 +235,7 @@ final class BookmarkStore: ObservableObject {
 
     private func save() {
         if let data = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(data, forKey: key)
+            try? data.write(to: Self.file, options: [.atomic, .completeFileProtection])
         }
     }
 }
@@ -369,6 +394,15 @@ struct BookmarksView: View {
 
     private var privateGrid: some View {
         ScrollView {
+            if bookmarks.pendingFetches > 0 {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading previews… \(bookmarks.pendingFetches) left")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 8)
+            }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: privateColumns), spacing: 8) {
                 ForEach(bookmarks.hidden) { b in
                     Button { open(b.url, true); dismiss() } label: {
@@ -385,6 +419,7 @@ struct BookmarksView: View {
             }
             .padding(8)
         }
+        .onAppear { bookmarks.fetchMissingPreviews() }
         .overlay {
             if bookmarks.hidden.isEmpty {
                 Text("Copy links, then tap Paste below.\nOr ★ a page in a private tab.")
