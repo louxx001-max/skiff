@@ -34,7 +34,7 @@ struct Bookmark: Codable, Identifiable, Hashable {
 
     /// True when every word of the query appears in the title, site or tags.
     func matches(_ query: String) -> Bool {
-        let haystack = ([title, url.host ?? ""] + tags).joined(separator: " ").lowercased()
+        let haystack = ([title, url.host ?? "", dead ? "unavailable" : ""] + tags).joined(separator: " ").lowercased()
         return query.lowercased().split(separator: " ").allSatisfy { haystack.contains($0) }
     }
 }
@@ -52,6 +52,24 @@ enum Thumbs {
     static func exists(_ id: UUID) -> Bool { FileManager.default.fileExists(atPath: file(id).path) }
     static func load(_ id: UUID) -> UIImage? { UIImage(contentsOfFile: file(id).path) }
     static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
+
+    /// True for screenshots that came out flat (white/black page) or heavily blurred (age gate).
+    static func looksBlank(_ image: UIImage) -> Bool {
+        guard let cg = image.cgImage else { return true }
+        let w = 96, h = 54
+        var px = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let values = px.map(Double.init)
+        let mean = values.reduce(0, +) / Double(values.count)
+        let spread = (values.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(values.count)).squareRoot()
+        var edges = 0.0
+        for y in 0..<h { for x in 0..<(w - 1) { edges += abs(values[y * w + x] - values[y * w + x + 1]) } }
+        edges /= Double(h * (w - 1))
+        return spread < 10 || edges < 3
+    }
 
     static func save(_ image: UIImage, for id: UUID) {
         let width: CGFloat = 480
@@ -159,6 +177,23 @@ final class BookmarkStore: ObservableObject {
     /// Fetches whatever private bookmarks are still missing (preview, auto tags, title),
     /// e.g. after an update or relaunch interrupted an import. Tried once per launch.
     func fetchMissingPreviews() {
+        let checkKey = "privateCheckVersion"
+        if UserDefaults.standard.integer(forKey: checkKey) < 2 {
+            UserDefaults.standard.set(2, forKey: checkKey)
+            // Earlier builds flagged links dead on weaker evidence and kept blank/blurred
+            // screenshots; clear both and look again.
+            for i in items.indices where items[i].isPrivate { items[i].dead = false }
+            let ids = hidden.map(\.id)
+            Task.detached(priority: .utility) {
+                let bad = ids.filter { id in Thumbs.load(id).map(Thumbs.looksBlank) ?? false }
+                await MainActor.run {
+                    bad.forEach(Thumbs.delete)
+                    self.thumbVersion += 1
+                    self.attempted.subtract(bad)
+                    self.fetchMissingPreviews()
+                }
+            }
+        }
         let missing = hidden.filter { !$0.dead && (!Thumbs.exists($0.id) || !$0.autoTagged) && !attempted.contains($0.id) }
         fetchDetails(missing.map(\.id), titles: false)
     }
@@ -253,7 +288,7 @@ final class BookmarkStore: ObservableObject {
             }
             items[i] = b
         }
-        if let image = result.image {
+        if let image = result.image, !Thumbs.looksBlank(image) {
             Thumbs.save(image, for: id)
             thumbVersion += 1
         }
@@ -296,11 +331,13 @@ final class BookmarkStore: ObservableObject {
         if [404, 410].contains(status) { return Page(dead: true, keywords: []) }
         guard (200..<400).contains(status) else { return nil }  // bot check / age gate: try the web view
         // A video link that lands on the site's front page usually means the video was taken down.
-        let landedOnRoot = ["", "/"].contains(response.url?.path ?? "/") && !["", "/"].contains(url.path)
         let head = data.prefix(400_000)
         guard let html = String(data: head, encoding: .utf8) ?? String(data: head, encoding: .isoLatin1) else { return nil }
-        let gone = landedOnRoot || html.range(of: PageRenderer.removedPattern,
-                                              options: [.regularExpression, .caseInsensitive]) != nil
+        // Only the page's own headline counts: "removed" text elsewhere (comments, other videos)
+        // and redirects (often just an age gate) aren't proof.
+        let headline = [#"<title[^>]*>([^<]+)</title>"#, #"<h1[^>]*>([^<]+)</h1>"#]
+            .compactMap { firstCapture($0, in: html) }.joined(separator: " ")
+        let gone = headline.range(of: PageRenderer.removedPattern, options: [.regularExpression, .caseInsensitive]) != nil
         // Every content="…" for property/name="<name>", in either attribute order.
         func metas(_ name: String) -> [String] {
             [
@@ -495,10 +532,6 @@ struct BookmarksView: View {
                     selecting = false
                 }
             }
-            .confirmationDialog("Remove \(bookmarks.deadIDs.count) links that no longer work?",
-                                isPresented: $confirmRemoveDead, titleVisibility: .visible) {
-                Button("Remove", role: .destructive) { bookmarks.remove(ids: bookmarks.deadIDs) }
-            }
         }
         .onChange(of: showPrivate) { if $0, !unlocked { unlock() } }
         .onChange(of: phase) { if $0 != .active { unlocked = false } }
@@ -589,7 +622,16 @@ struct BookmarksView: View {
                     Text("\(bookmarks.deadIDs.count) link\(bookmarks.deadIDs.count == 1 ? "" : "s") don't work anymore")
                         .font(.footnote)
                     Spacer()
+                    Button("Review") { query = "unavailable" }.font(.footnote)
                     Button("Remove") { confirmRemoveDead = true }.font(.footnote.bold())
+                }
+                // On the banner itself: several dialogs/alerts on one view don't all fire.
+                .alert("Remove \(bookmarks.deadIDs.count) links that no longer work?", isPresented: $confirmRemoveDead) {
+                    Button("Remove", role: .destructive) {
+                        bookmarks.remove(ids: bookmarks.deadIDs)
+                        if query == "unavailable" { query = "" }
+                    }
+                    Button("Cancel", role: .cancel) {}
                 }
                 .padding(10)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))

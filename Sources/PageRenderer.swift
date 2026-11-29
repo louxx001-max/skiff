@@ -48,6 +48,7 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
         let item = queue.removeFirst()
         current = item
         status = 0
+        gateCleared = false
         guard let wv = webView ?? makeWebView() else {
             finish(Result())
             return
@@ -66,10 +67,9 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
         config.applicationNameForUserAgent = "Version/18.0 Mobile/15E148 Safari/604.1"
-        // A phone-sized page so layouts match what you'd see; nearly transparent and behind
-        // everything, since WebKit only renders (and snapshots) views that are in a window.
+        // A phone-sized page so layouts match what you'd see. Fully opaque but placed under the
+        // app's own view: WebKit skips painting near-invisible views, which gave white stills.
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
-        wv.alpha = 0.01
         wv.isUserInteractionEnabled = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -96,9 +96,47 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // Give script-built players a moment to appear.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.inspect() }
+        // Clicking through a gate can load a new page; only the latest load gets inspected.
+        finishCount += 1
+        let n = finishCount
+        let look = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                if self?.finishCount == n { self?.inspect() }
+            }
+        }
+        guard !gateCleared else { return look() }
+        gateCleared = true
+        // Let scripts build the page, click through any "I'm 18" gate and strip blur, then look.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, let wv = self.webView, self.finishCount == n else { return }
+            wv.evaluateJavaScript(Self.gateScript) { _, _ in look() }
+        }
     }
+
+    private var gateCleared = false
+    private var finishCount = 0
+
+    private static let gateScript = """
+    (() => {
+      const yes = /^(i am|i'm|im) (18|over 18|an adult)|^(enter|yes|ok|continue|agree|i agree|accept|accept all)\\b|over 18|18\\+|i am of legal age/i;
+      document.querySelectorAll('button,a,[role=button],input[type=button],input[type=submit]').forEach(b => {
+        const t = (b.innerText || b.value || '').trim();
+        if (t.length < 40 && yes.test(t)) { try { b.click(); } catch (e) {} }
+      });
+      document.querySelectorAll('*').forEach(e => {
+        const cs = getComputedStyle(e);
+        if (cs.filter.includes('blur')) e.style.filter = 'none';
+        if ((cs.backdropFilter || cs.webkitBackdropFilter || '').includes('blur')) {
+          e.style.backdropFilter = 'none'; e.style.webkitBackdropFilter = 'none';
+        }
+        // Full-screen fixed overlays (age gates, cookie walls) cover the player.
+        if (cs.position === 'fixed' && e.offsetWidth >= innerWidth * 0.9 && e.offsetHeight >= innerHeight * 0.9) e.remove();
+      });
+      document.documentElement.style.overflow = 'auto';
+      document.body && (document.body.style.overflow = 'auto');
+    })()
+    """
+
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         inspect()
@@ -108,18 +146,19 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private static let script = """
     (() => {
-      const text = (document.body ? document.body.innerText : '').slice(0, 20000);
-      const gone = new RegExp(\(String(reflecting: removedPattern)), 'i').test(text);
+      // Only the headline counts as proof the video was removed.
+      const headline = [document.title, ...Array.from(document.querySelectorAll('h1,h2')).slice(0, 3).map(h => h.innerText)].join(' ');
+      const gone = new RegExp(\(String(reflecting: removedPattern)), 'i').test(headline);
       const meta = document.querySelector('meta[property="og:image"],meta[name="og:image"],meta[name="twitter:image"]');
       const video = document.querySelector('video');
-      let el = video;
-      if (!el) {
-        let area = 0;
-        document.querySelectorAll('img').forEach(img => {
-          const r = img.getBoundingClientRect();
-          if (r.width * r.height > area) { area = r.width * r.height; el = img; }
-        });
-      }
+      let el = video, biggest = null, area = 0;
+      document.querySelectorAll('img').forEach(img => {
+        const r = img.getBoundingClientRect();
+        if (r.width * r.height > area) { area = r.width * r.height; biggest = img; }
+      });
+      if (!el) el = biggest;
+      const imgSrc = biggest && area > 120 * 70
+        ? (biggest.currentSrc || biggest.src || biggest.dataset.src || biggest.dataset.original || null) : null;
       let rect = null;
       if (el) {
         el.scrollIntoView({block: 'center'});
@@ -138,7 +177,7 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
       return JSON.stringify({
         gone, path: location.pathname, keywords,
         title: (og && og.content) || document.title || null,
-        image: (meta && meta.content) || (video && video.poster) || null, rect
+        image: (meta && meta.content) || (video && video.poster) || imgSrc || null, rect
       });
     })()
     """
@@ -154,15 +193,14 @@ final class PageRenderer: NSObject, WKNavigationDelegate, WKUIDelegate {
                 var keywords: [String]?; var title: String?
             }
             let info = (value as? String).flatMap { try? JSONDecoder().decode(Info.self, from: Data($0.utf8)) }
-            let landedOnRoot = ["", "/"].contains(info?.path ?? "x") && !["", "/"].contains(item.url.path)
-            let dead = [404, 410].contains(self.status) || (info?.gone ?? false) || landedOnRoot
+            let dead = [404, 410].contains(self.status) || (info?.gone ?? false)
             if dead { return self.finish(Result(dead: true)) }
             self.details = (info?.title, info?.keywords ?? [])
 
             if let src = info?.image, let imageURL = URL(string: src, relativeTo: wv.url ?? item.url) {
                 Task { @MainActor in
                     if let (data, _) = try? await self.session.data(from: imageURL.absoluteURL),
-                       let image = UIImage(data: data) {
+                       let image = UIImage(data: data), !Thumbs.looksBlank(image) {
                         self.finish(Result(image: image))
                     } else {
                         self.snapshot(wv, info?.rect)
