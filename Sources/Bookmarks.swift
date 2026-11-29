@@ -456,6 +456,10 @@ struct BookmarksView: View {
     @State private var tagText = ""
     @State private var confirmDelete = false
     @State private var confirmRemoveDead = false
+    /// Long-press delete mode: tiles wiggle and show an ✕.
+    @State private var jiggling = false
+    @State private var actionTarget: Bookmark?
+    @State private var undo: (bookmark: Bookmark, index: Int, thumb: Data?)?
 
     private var visible: [Bookmark] {
         query.isEmpty ? bookmarks.hidden : bookmarks.hidden.filter { $0.matches(query) }
@@ -470,7 +474,9 @@ struct BookmarksView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    if unlocked {
+                    if jiggling {
+                        Button("Done") { withAnimation { jiggling = false } }.bold()
+                    } else if unlocked {
                         HStack(spacing: 16) {
                             Button(selecting ? "Cancel" : "Select") {
                                 selecting.toggle()
@@ -589,51 +595,63 @@ struct BookmarksView: View {
                 .padding(.top, 8)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: privateColumns), spacing: 8) {
-                ForEach(visible) { b in
-                    Button {
-                        if selecting {
-                            if selected.contains(b.id) { selected.remove(b.id) } else { selected.insert(b.id) }
-                        } else {
-                            open(b.url, true)
-                            dismiss()
-                        }
-                    } label: {
-                        ThumbView(id: b.id, version: bookmarks.thumbVersion)
-                            .overlay {
-                                if b.dead {
-                                    Text("Unavailable")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(.red.opacity(0.85), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, b in
+                    tile(b)
+                        // Home-screen style wiggle while in delete mode.
+                        .rotationEffect(.degrees(jiggling ? (index.isMultiple(of: 2) ? 0.8 : -0.8) : 0))
+                        .animation(jiggling ? .easeInOut(duration: 0.14).repeatForever(autoreverses: true) : .default,
+                                   value: jiggling)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if jiggling {
+                                actionTarget = b
+                            } else if selecting {
+                                if selected.contains(b.id) { selected.remove(b.id) } else { selected.insert(b.id) }
+                            } else {
+                                open(b.url, true)
+                                dismiss()
                             }
-                            .overlay(alignment: .topTrailing) {
-                                if selecting {
-                                    Image(systemName: selected.contains(b.id) ? "checkmark.circle.fill" : "circle")
-                                        .font(.title2)
-                                        .foregroundStyle(.white, selected.contains(b.id) ? Color.accentColor : .black.opacity(0.3))
-                                        .padding(8)
-                                }
-                            }
-                            .opacity(selecting && !selected.contains(b.id) ? 0.7 : 1)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button { tagText = b.tags.joined(separator: ", "); tagging = [b.id] } label: {
-                            Label("Tags", systemImage: "tag")
                         }
-                        Button { bookmarks.fetchDetails([b.id], titles: false, force: true) } label: {
-                            Label("Reload Preview", systemImage: "photo")
+                        .onLongPressGesture(minimumDuration: 0.4) {
+                            guard !selecting else { return }
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            jiggling = true
                         }
-                        Button(role: .destructive) { bookmarks.remove(b) } label: { Label("Delete", systemImage: "trash") }
-                    }
+                }
+            }
+            .confirmationDialog("", isPresented: Binding(get: { actionTarget != nil },
+                                                         set: { if !$0 { actionTarget = nil } })) {
+                if let b = actionTarget {
+                    Button("Tags") { tagText = b.tags.joined(separator: ", "); tagging = [b.id] }
+                    Button("Reload Preview") { bookmarks.fetchDetails([b.id], titles: false, force: true) }
                 }
             }
             .padding(8)
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search tags or titles")
+        .overlay(alignment: .bottom) {
+            if let u = undo {
+                HStack {
+                    Text("Deleted").font(.subheadline)
+                    Spacer()
+                    Button("Undo") {
+                        bookmarks.items.insert(u.bookmark, at: min(u.index, bookmarks.items.count))
+                        if let data = u.thumb { try? data.write(to: Thumbs.file(u.bookmark.id), options: .completeFileProtection) }
+                        bookmarks.thumbVersion += 1
+                        undo = nil
+                    }
+                    .bold()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.regularMaterial, in: Capsule())
+                .padding()
+                .task(id: u.bookmark.id) {
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    if undo?.bookmark.id == u.bookmark.id { withAnimation { undo = nil } }
+                }
+            }
+        }
         .onAppear { bookmarks.fetchMissingPreviews() }
         .overlay {
             if bookmarks.hidden.isEmpty {
@@ -644,6 +662,46 @@ struct BookmarksView: View {
                 Text("No matches").foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func tile(_ b: Bookmark) -> some View {
+        ThumbView(id: b.id, version: bookmarks.thumbVersion)
+            .overlay {
+                if b.dead {
+                    Text("Unavailable")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.red.opacity(0.85), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if jiggling {
+                    Button { delete(b) } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title)
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, .black.opacity(0.65))
+                    }
+                    .padding(6)
+                    .transition(.scale.combined(with: .opacity))
+                } else if selecting {
+                    Image(systemName: selected.contains(b.id) ? "checkmark.circle.fill" : "circle")
+                        .font(.title2)
+                        .foregroundStyle(.white, selected.contains(b.id) ? Color.accentColor : .black.opacity(0.3))
+                        .padding(8)
+                }
+            }
+            .opacity(selecting && !selected.contains(b.id) ? 0.7 : 1)
+    }
+
+    private func delete(_ b: Bookmark) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let index = bookmarks.items.firstIndex(of: b) ?? bookmarks.items.count
+        let thumb = try? Data(contentsOf: Thumbs.file(b.id))
+        withAnimation { bookmarks.remove(b) }
+        undo = (b, index, thumb)
     }
 
     private var lockedView: some View {
