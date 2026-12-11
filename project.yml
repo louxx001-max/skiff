@@ -16,6 +16,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         NSFaceIDUsageDescription: Unlock your private bookmarks.
+        NSPhotoLibraryAddUsageDescription: Save images from web pages to Photos.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
